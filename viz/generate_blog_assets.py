@@ -435,6 +435,12 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
         stage = str(row.get("stage_id", "?"))
         config = row.get("config_flags") or {}
         batch = row.get("batch_size")
+        sweep_cap = stage == "REF-vllm" or (
+            stage not in {"B8", "B9"} and config.get("scheduler") == "continuous"
+        )
+        if sweep_cap:
+            config = {key: value for key, value in config.items() if key != "max_batch_size"}
+            batch = None
         remaining_variant = {key: value for key, value in variant.items() if key != "concurrency"}
         workload_key = json.dumps(
             [row.get(key) for key in ("gpu_name", "prompt_len", "gen_len", "num_requests")]
@@ -454,7 +460,8 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
     for i, ((stage, batch, cumulative, config, variant, workload), group) in enumerate(
         groups.items()
     ):
-        label = f"{stage} · {'cumulative' if cumulative else 'isolated'}"
+        kind = "reference" if stage == "REF-vllm" else "cumulative" if cumulative else "isolated"
+        label = f"{stage} · {kind}"
         if batch is not None:
             label += f" · batch {batch}"
         label += (
@@ -467,9 +474,12 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
                 value = _number(row, metric)
                 if value is not None:
                     peak = float(row["max_concurrent_requests"])
-                    repeats[json.dumps(_workload_variant(row), sort_keys=True)].append(
-                        (peak, value)
-                    )
+                    repeat_key = [
+                        _workload_variant(row),
+                        (row.get("config_flags") or {}).get("max_batch_size"),
+                        row.get("batch_size"),
+                    ]
+                    repeats[json.dumps(repeat_key, sort_keys=True)].append((peak, value))
             points = sorted(
                 (statistics.median(p[0] for p in values), statistics.median(p[1] for p in values))
                 for values in repeats.values()

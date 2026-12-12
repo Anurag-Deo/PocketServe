@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 FIGURES = (
     "fig01_track_a_ladder",
@@ -275,13 +276,14 @@ def test_isolated_baseline_uses_matching_control_configuration() -> None:
     assert "unavailable" in table_track_a(rows[1:])
 
 
-def test_concurrency_uses_observed_peak_and_separates_configurations() -> None:
+@pytest.mark.parametrize("stage", ["B8", "B9", "BMAX"])
+def test_concurrency_uses_observed_peak_and_separates_configurations(stage: str) -> None:
     import matplotlib.pyplot as plt
 
     from viz.generate_blog_assets import figure_concurrency
 
     common = {
-        "stage_id": "B8",
+        "stage_id": stage,
         "cumulative": True,
         "config_flags": {"scheduler": "static"},
         "e2e_p99_ms": 10.0,
@@ -329,6 +331,77 @@ def test_concurrency_uses_observed_peak_and_separates_configurations() -> None:
         ([7.0], [30.0]),
     ]
     assert any("batch 4" in str(line.get_label()) for line in lines)
+    plt.close(fig)
+
+
+def test_concurrency_connects_continuous_caps_without_merging_other_flags() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_concurrency
+
+    common = {"stage_id": "B10", "cumulative": True, "num_requests": 64}
+    rows = [
+        {
+            **common,
+            "batch_size": cap,
+            "config_flags": {"scheduler": "continuous", "max_batch_size": cap, "quant": quant},
+            "variant": {"concurrency": cap},
+            "max_concurrent_requests": peak,
+            "total_tok_s": rate,
+        }
+        for cap, peak, rate, quant in (
+            (4, 3, 10.0, "bf16"),
+            (4, 5, 20.0, "bf16"),
+            (8, 7, 30.0, "bf16"),
+            (8, 6, 40.0, "int4"),
+        )
+    ]
+    fig = figure_concurrency(rows, "GPU")
+    assert fig is not None
+    assert sorted(
+        (np.asarray(line.get_xdata()).tolist(), np.asarray(line.get_ydata()).tolist())
+        for line in fig.axes[0].lines
+    ) == [([4.0, 7.0], [15.0, 30.0]), ([6.0], [40.0])]
+    plt.close(fig)
+
+
+def test_concurrency_includes_labeled_vllm_reference_only_with_observed_peak() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_concurrency
+
+    common = {
+        "stage_id": "REF-vllm",
+        "cumulative": False,
+        "config_flags": {"vllm_version": "0.1", "model": "test"},
+        "num_requests": 64,
+    }
+    rows = [
+        {
+            **common,
+            "variant": {"workload": "variable", "reference_for": "BMAX", "concurrency": 4},
+            "max_concurrent_requests": 3,
+            "total_tok_s": 10.0,
+        },
+        {
+            **common,
+            "variant": {"workload": "variable", "reference_for": "BMAX", "concurrency": 8},
+            "max_concurrent_requests": 7,
+            "total_tok_s": 20.0,
+        },
+        {
+            **common,
+            "variant": {"workload": "variable", "reference_for": "BMAX", "concurrency": 16},
+            "total_tok_s": 999.0,
+        },
+    ]
+    fig = figure_concurrency(rows, "GPU")
+    assert fig is not None
+    (line,) = fig.axes[0].lines
+    assert np.asarray(line.get_xdata()).tolist() == [3.0, 7.0]
+    assert np.asarray(line.get_ydata()).tolist() == [10.0, 20.0]
+    assert "vllm" in str(line.get_label()).lower()
+    assert "isolated" not in str(line.get_label()).lower()
     plt.close(fig)
 
 
