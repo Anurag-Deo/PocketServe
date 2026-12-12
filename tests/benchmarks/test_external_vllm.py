@@ -67,3 +67,113 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
     assert row["ttft_ms"] == pytest.approx(100)
     assert row["per_token_times_ms"] == pytest.approx([200])
     assert result["total_tok_s"] == pytest.approx(2.5)
+    assert "max_concurrent_requests" not in result
+    assert "Running concurrency was unavailable" in result["notes"]
+
+
+def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """External IDs, common arrival, step timestamps and observed peak survive interleaving."""
+
+    class Engine:
+        def __init__(self) -> None:
+            self.ids: list[str] = []
+            self.count = 0
+
+        def add_request(self, request_id: str, *_args: object) -> str:
+            self.ids.append(request_id)
+            return request_id + "-internal"
+
+        def has_unfinished_requests(self) -> bool:
+            return self.count < 3
+
+        def step(self) -> list[object]:
+            assert len(self.ids) == 2 and len(set(self.ids)) == 2
+            self.count += 1
+            first, second = self.ids
+            samples = [
+                [(second, [7], False), (first, [1], False)],
+                [(first, [1, 2], True), (second, [7, 8], False)],
+                [(second, [7, 8, 9], True)],
+            ]
+            return [
+                SimpleNamespace(
+                    request_id=key,
+                    finished=finished,
+                    outputs=[SimpleNamespace(token_ids=tokens)],
+                )
+                for key, tokens, finished in samples[self.count - 1]
+            ]
+
+    class LLM:
+        def __init__(self, **kwargs: object) -> None:
+            assert kwargs["disable_log_stats"] is False
+            self.llm_engine = Engine()
+
+        def generate(self, *_args: object, **_kwargs: object) -> list[object]:
+            return []
+
+        def reset_prefix_cache(self) -> bool:
+            return True
+
+        def get_metrics(self) -> list[object]:
+            return [
+                SimpleNamespace(
+                    name="vllm:num_requests_running",
+                    value=[2, 1, 0][self.llm_engine.count - 1],
+                )
+            ]
+
+    modules = {
+        "torch": SimpleNamespace(
+            __version__="t", cuda=SimpleNamespace(get_device_name=lambda: "gpu")
+        ),
+        "vllm": SimpleNamespace(__version__="0.35.0", LLM=LLM, SamplingParams=lambda **kw: kw),
+        "triton": SimpleNamespace(__version__="tr"),
+    }
+    monkeypatch.setattr(external_vllm.importlib, "import_module", lambda name: modules[name])
+    monkeypatch.setattr(external_vllm, "_driver_version", lambda: "driver")
+    stamps = iter([10.0, 11.0, 12.0, 13.0, 14.0])
+    monkeypatch.setattr(external_vllm.time, "perf_counter", lambda: next(stamps))
+    args = Namespace(
+        model="m",
+        enforce_eager=False,
+        gpu_memory_utilization=0.8,
+        concurrency=4,
+        per_sequence=False,
+        streaming=True,
+    )
+    result = external_vllm._run(
+        args,
+        [
+            {"prompt_ids": [1, 2], "max_new_tokens": 2, "temperature": 0.0},
+            {"prompt_ids": [3], "max_new_tokens": 3, "temperature": 0.0},
+        ],
+    )
+    first, second = result["per_request"]
+    assert first["arrival_time_s"] == second["arrival_time_s"] == 10.0
+    assert first["token_times_s"] == [11.0, 12.0]
+    assert second["token_times_s"] == [11.0, 12.0, 13.0]
+    assert first["wall_time_s"] == 2.0 and second["wall_time_s"] == 3.0
+    assert first["ttft_ms"] == second["ttft_ms"] == 1000.0
+    assert first["per_token_times_ms"] == [1000.0]
+    assert second["per_token_times_ms"] == [1000.0, 1000.0]
+    assert result["max_concurrent_requests"] == 2
+    assert result["output_tok_s"] == 1.25
+    assert result["total_tok_s"] == 2.0
+
+
+def test_streaming_cli_does_not_require_per_sequence(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent streaming is accepted by the CLI."""
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    path = Path(str(tmp_path))
+    source = path / "workload.json"
+    source.write_text('[{"prompt_ids": [1], "max_new_tokens": 1, "temperature": 0}]')
+    monkeypatch.setattr(external_vllm, "_gpu_lock", nullcontext)
+    monkeypatch.setattr(external_vllm, "_run", lambda args, requests: {"streaming": args.streaming})
+    output = path / "result.json"
+    external_vllm.main(["--input", str(source), "--output", str(output), "--streaming"])
+    assert output.read_text().strip() == '{\n  "streaming": true\n}'

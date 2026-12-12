@@ -62,7 +62,9 @@ def test_converts_vllm_run_to_track_result(tmp_path: Path) -> None:
     assert result["output_tok_s"] == 40.0
     assert "decode_tok_s" not in result
     assert result["num_requests"] == 2
-    assert result["variant"]["total_generated_tokens"] == 80
+    assert result["variant"]["workload"] == "variable"
+    assert "wall_time_s" not in result["variant"]
+    assert "total_generated_tokens" not in result["variant"]
     assert result["variant"]["reference_for"] == "BMAX"
     assert result["variant"]["concurrency"] == 8
     assert result["config_flags"]["vllm_version"] == "0.35.0"
@@ -108,6 +110,63 @@ def test_streaming_latencies_are_converted() -> None:
     assert row["ttft_ms"] == 10.0 and row["e2e_p99_ms"] == 16.0
     assert row["first_to_last_p99_ms"] == 6.0
     assert row["itl_p99_ms"] == pytest.approx(3.98)
+
+
+def test_track_b_streaming_uses_completion_and_observed_concurrency() -> None:
+    """B rows group repeatably and use arrival-to-completion, not last-token time."""
+    data = {
+        "vllm_version": "0.35.0",
+        "model": "m",
+        "dtype": "bfloat16",
+        "enforce_eager": False,
+        "gpu_memory_utilization": 0.8,
+        "timestamp": "now",
+        "gpu_name": "gpu",
+        "driver_version": "d",
+        "torch_version": "t",
+        "triton_version": "tr",
+        "num_requests": 2,
+        "total_generated_tokens": 3,
+        "wall_time_s": 4.0,
+        "output_tok_s": 0.75,
+        "notes": "streaming",
+        "per_sequence": False,
+        "max_concurrent_requests": 2,
+        "per_request": [
+            {
+                "prompt_len": 2,
+                "max_new_tokens": 2,
+                "temperature": 0.0,
+                "wall_time_s": 2.5,
+                "ttft_ms": 1000.0,
+                "per_token_times_ms": [1000.0],
+            },
+            {
+                "prompt_len": 3,
+                "max_new_tokens": 1,
+                "temperature": 0.0,
+                "wall_time_s": 3.0,
+                "ttft_ms": 1000.0,
+                "per_token_times_ms": [],
+            },
+        ],
+    }
+    row = _convert(data, "B", "BMAX", 4, "bmax-repeat-1").to_dict()
+    variant = row["variant"]
+    assert isinstance(variant, dict)
+    assert variant["workload"] == "variable"
+    assert variant["concurrency"] == 4
+    assert "wall_time_s" not in variant
+    assert "total_generated_tokens" not in variant
+    assert row["max_concurrent_requests"] == 2
+    assert row["e2e_p99_ms"] == 2995.0
+    assert row["first_to_last_p99_ms"] == 990.0
+    data["wall_time_s"] = 5.0
+    data["total_generated_tokens"] = 4
+    other = _convert(data, "B", "BMAX", 4, "bmax-repeat-2").to_dict()
+    assert row["variant"] == other["variant"]
+    del data["max_concurrent_requests"]
+    assert "max_concurrent_requests" not in _convert(data, "B", "BMAX", 4, "x").to_dict()
 
 
 def test_export_a6_uses_the_stage_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

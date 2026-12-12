@@ -86,9 +86,7 @@ def _convert(
 ) -> ResultLine:
     variant: dict[str, object] = {
         "reference_for": stage,
-        "workload": workload,
-        "total_generated_tokens": data["total_generated_tokens"],
-        "wall_time_s": data["wall_time_s"],
+        "workload": "variable" if track == "B" else workload,
         "per_sequence": data.get("per_sequence", False),
     }
     if concurrency is not None:
@@ -135,18 +133,30 @@ def _convert(
         prompt_len=next(iter(prompt_lengths)) if len(prompt_lengths) == 1 else None,
         gen_len=next(iter(generation_lengths)) if len(generation_lengths) == 1 else None,
         ttft_ms=percentile([r["ttft_ms"] for r in timed], 0.5),
-        e2e_p99_ms=percentile([r["ttft_ms"] + sum(r["per_token_times_ms"]) for r in timed], 0.99),
+        e2e_p99_ms=percentile(
+            [
+                r["wall_time_s"] * 1000
+                if r.get("wall_time_s") is not None
+                else r["ttft_ms"] + sum(r["per_token_times_ms"])
+                for r in timed
+            ],
+            0.99,
+        ),
         first_to_last_p99_ms=percentile([sum(r["per_token_times_ms"]) for r in timed], 0.99),
         tpot_p50_ms=percentile(tpots, 0.5),
         tpot_p99_ms=percentile(tpots, 0.99),
         itl_p99_ms=percentile(gaps, 0.99),
         output_tok_s=data["output_tok_s"],
+        max_concurrent_requests=data.get("max_concurrent_requests"),
         total_tok_s=(
             data["total_generated_tokens"] + sum(r["prompt_len"] for r in data["per_request"])
         )
         / data["wall_time_s"],
         variant=variant,
-        notes=data["notes"],
+        notes=(
+            f"{data['notes']} Wall time: {data['wall_time_s']} s; "
+            f"generated tokens: {data['total_generated_tokens']}."
+        ),
     )
 
 

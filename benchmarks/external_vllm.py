@@ -98,6 +98,9 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
     }
     if args.concurrency is not None:
         options["max_num_seqs"] = args.concurrency
+    if args.streaming:
+        # LLM disables stats by default; V1 get_metrics() requires them.
+        options["disable_log_stats"] = False
     llm = vllm.LLM(**options)
     prompts = [{"prompt_token_ids": request["prompt_ids"]} for request in requests]
     params = [
@@ -114,6 +117,21 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
     if not llm.reset_prefix_cache():
         raise RuntimeError("vLLM could not clear the warmup prefix cache")
     per_request: list[dict[str, Any]] = []
+    max_concurrent_requests: int | None = None
+
+    def sample_running() -> None:
+        nonlocal max_concurrent_requests
+        get_metrics = getattr(llm, "get_metrics", None)
+        if get_metrics is None:
+            return
+        try:
+            metrics = get_metrics()
+        except (AttributeError, NotImplementedError, AssertionError):
+            return
+        values = [metric.value for metric in metrics if metric.name == "vllm:num_requests_running"]
+        if values:
+            running = int(sum(values))
+            max_concurrent_requests = max(max_concurrent_requests or 0, running)
 
     def record(
         output: Any,
@@ -154,6 +172,7 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
                         count = len(current.outputs[0].token_ids)
                         token_times.extend([stamp] * (count - len(token_times)))
                         output = current
+                    sample_running()
                 if output is None:
                     raise RuntimeError("vLLM produced no output for the streaming request")
                 elapsed = time.perf_counter() - request_start
@@ -162,6 +181,33 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
                 output = llm.generate([prompt], [sampling], use_tqdm=False)[0]
                 elapsed = time.perf_counter() - request_start
                 record(output, request, elapsed)
+    elif args.streaming:
+        engine = llm.llm_engine
+        token_times_by_id: dict[str, list[float]] = {}
+        indices: dict[str, int] = {}
+        completed: dict[str, tuple[Any, float]] = {}
+        for index, (prompt, sampling) in enumerate(zip(prompts, params, strict=True)):
+            request_id = f"benchmark-{index}"
+            indices[request_id] = index
+            token_times_by_id[request_id] = []
+            # add_request returns an internal ID, but RequestOutput uses the external ID.
+            engine.add_request(request_id, prompt, sampling)
+        while engine.has_unfinished_requests():
+            outputs = engine.step()
+            stamp = time.perf_counter() - start
+            for output in outputs:
+                request_id = output.request_id
+                token_times = token_times_by_id[request_id]
+                count = len(output.outputs[0].token_ids)
+                token_times.extend([stamp] * (count - len(token_times)))
+                if output.finished:
+                    completed[request_id] = (output, stamp)
+            sample_running()
+        if len(completed) != len(requests):
+            raise RuntimeError("vLLM did not produce a final output for every streaming request")
+        for request_id, index in indices.items():
+            output, completion = completed[request_id]
+            record(output, requests[index], completion, token_times_by_id[request_id], start)
     else:
         outputs = llm.generate(prompts, params, use_tqdm=False)
         batch_elapsed = time.perf_counter() - start
@@ -169,7 +215,7 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             record(output, request, batch_elapsed if len(requests) == 1 else None)
     elapsed = time.perf_counter() - start
     generated = sum(request["generated_tokens"] for request in per_request)
-    return {
+    result: dict[str, Any] = {
         "vllm_version": str(vllm.__version__),
         "torch_version": str(torch.__version__),
         "triton_version": str(triton.__version__),
@@ -195,13 +241,23 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             "A warmup of up to 10 tokens precedes measurement and its prefix cache is cleared; "
             "EOS is ignored to match the ablation runner. "
             + (
-                "Per-sequence streaming uses monotonic arrival and token timestamps at the "
-                "engine step boundary; tokens emitted in one step share a timestamp."
+                "Streaming uses monotonic arrival and token timestamps at the engine step "
+                "boundary; tokens emitted in one step share a timestamp. "
+                "Running concurrency is sampled from vLLM scheduler stats after each step; "
+                "sampling and stats logging add overhead and may miss within-step peaks."
                 if args.streaming
-                else "TTFT and inter-token timings require --per-sequence --streaming."
+                else "TTFT and inter-token timings require --streaming."
+            )
+            + (
+                " Running concurrency was unavailable."
+                if args.streaming and max_concurrent_requests is None
+                else ""
             )
         ),
     }
+    if max_concurrent_requests is not None:
+        result["max_concurrent_requests"] = max_concurrent_requests
+    return result
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -224,8 +280,6 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--gpu-memory-utilization must be in (0, 1]")
     if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be positive")
-    if args.streaming and not args.per_sequence:
-        parser.error("--streaming requires --per-sequence")
     if args.per_sequence and args.concurrency not in (None, 1):
         parser.error("--per-sequence cannot be combined with concurrency greater than 1")
     try:
