@@ -1,6 +1,10 @@
 .venv/
 .scratch/
 envs/
+.env
+.env.*
+/state.md
+/blog-draft/
 data/
 build/
 dist/

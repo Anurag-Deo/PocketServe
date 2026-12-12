@@ -38,4 +38,25 @@ One run per cap in the matched sweep. All caps were reached. The burst ends at 5
 - [PocketServe raw rows](pocketserve.jsonl) (experiment label added; failed gates are not throughput results)
 - [vLLM compact rows](vllm.jsonl) (ITL and TPOT derived from archived streaming request gaps; non-streaming control has no token latencies; traces retained on Modal)
 - [Trace-derived kernel totals](profiles.json), [paged attention probe](native-microbench.json), [provenance](manifest.json)
-- [Decisions, caveats, and reproduction](../../../state.md)
+
+## Reproduce the repeated finalists
+
+```bash
+uv run python -m benchmarks.compare_external --export peak
+uv run python -m benchmarks.run_ablation --stage BMAX --refresh-hardware \
+  --workload-input workloads/peak.json --concurrency 384 --repeat 3 \
+  --set quant=bf16 kv_dtype=bf16 compile=inductor cuda_graph=true \
+  kv_cache=paged attn_backend=paged_flash scheduler=continuous prefix_cache=true \
+  chunked_prefill=true block_size=256 max_num_batched_tokens=16384 kv_pool_fraction=0.8 \
+  'triton_fusions=[rmsnorm,qknorm_rope,swiglu]'
+
+for cap in 384 512; do
+  for trial in 1 2 3; do
+    envs/vllm/bin/python -m benchmarks.external_vllm --input workloads/peak.json \
+      --output "results/vllm-peak-c${cap}-r${trial}.json" --concurrency "$cap" \
+      --max-num-batched-tokens 16384 --streaming
+  done
+done
+```
+
+Use vLLM 0.35.0 in a separate environment. The explicit budget matches the effective default in this experiment. The PocketServe command appends to the Track B results.

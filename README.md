@@ -14,7 +14,7 @@ Inductor provided most of the measured gain ([without custom fusions](results/mo
 
 ## BF16 peak throughput
 
-On a separate 512-request burst, PocketServe reached **9,090 output tok/s** at cap 384, versus **11,302 tok/s** for vLLM at the same cap. vLLM reached **11,845 tok/s** at cap 512. These are medians of three trials on RTX PRO 6000 Blackwell, with BF16 weights and BF16 KV on both engines. See the [full sweep and raw evidence](results/modal/bf16-peak/peak.md) and [profiling and reproduction notes](state.md).
+On a separate 512-request burst, PocketServe reached **9,090 output tok/s** at cap 384, versus **11,302 tok/s** for vLLM at the same cap. vLLM reached **11,845 tok/s** at cap 512. These are medians of three trials on RTX PRO 6000 Blackwell, with BF16 weights and BF16 KV on both engines. See the [full sweep, profiling evidence, and reproduction](results/modal/bf16-peak/peak.md).
 
 ## What it implements
 
