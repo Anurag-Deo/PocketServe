@@ -1,6 +1,7 @@
 """Capture one engine decode step as a Chrome trace and kernel-time table."""
 
 import argparse
+import sys
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -14,10 +15,10 @@ from nano_infer.serving.engine import LLMEngine
 from nano_infer.serving.sampling import SamplingParams
 from nano_infer.serving.speculative import SpeculativeDecoder
 
-if __package__:
-    from benchmarks.workloads import track_a_prompt
-else:
-    from workloads import track_a_prompt
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from benchmarks.workloads import track_a_prompt
 
 
 def _profile_speculative(decoder: SpeculativeDecoder, prompt: list[int], prof: Any) -> None:
