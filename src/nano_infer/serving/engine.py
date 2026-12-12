@@ -22,7 +22,7 @@ from nano_infer.runtime import StepTimer
 from nano_infer.serving.block_manager import BlockManager
 from nano_infer.serving.cuda_graph import DecodeGraphRunner
 from nano_infer.serving.request import Request
-from nano_infer.serving.sampling import SamplingParams, sample
+from nano_infer.serving.sampling import SamplingParams, sample_many
 from nano_infer.serving.scheduler import Scheduler
 from nano_infer.weights import load_weights
 

@@ -1,5 +1,6 @@
 """Greedy and truncated categorical token sampling."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -44,3 +45,21 @@ def sample(logits: Tensor, params: SamplingParams, generator: torch.Generator) -
     if params.temperature == 0:
         return logits.argmax(dim=-1)
     return torch.multinomial(probabilities(logits, params), 1, generator=generator).squeeze(-1)
+
+
+def sample_many(
+    logits: Tensor, params: Sequence[SamplingParams], generator: torch.Generator
+) -> list[int]:
+    """Batch greedy reductions, retaining the existing stochastic path and RNG order."""
+    if not params:
+        return []
+    tokens = [0] * len(params)
+    greedy = [index for index, param in enumerate(params) if param.temperature == 0]
+    if greedy:
+        greedy_tokens = logits[greedy].argmax(dim=-1).tolist()
+        for index, token in zip(greedy, greedy_tokens, strict=True):
+            tokens[index] = token
+    for index, param in enumerate(params):
+        if param.temperature != 0:
+            tokens[index] = int(sample(logits[index : index + 1], param, generator).item())
+    return tokens
