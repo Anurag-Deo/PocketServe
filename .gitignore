@@ -1,0 +1,14 @@
+.venv/
+envs/vllm/
+data/
+build/
+dist/
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Regenerable binary outputs of the oracle and the profiler.
+results/oracle/*.pt
+results/traces/

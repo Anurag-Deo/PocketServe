@@ -1,6 +1,6 @@
 # nano-infer: design
 
-Status: draft, awaiting owner approval
+Status: approved by the owner on 2026-12-12, with the additions in section 12
 Date: 2026-12-12
 Owner's brief: the attached "nano-infer" ablation plan (Python + PyTorch + Triton LLM engine for `Qwen/Qwen3-1.7B` on an RTX 5070 Laptop GPU, written up as a Hugging Face blog post).
 
@@ -25,6 +25,8 @@ Goals
 - Total engine size about 2,000 to 3,000 lines of readable Python and Triton, no C++ build step.
 - Lossless stages produce the same greedy tokens as Hugging Face transformers.
 - Lossy stages report their quality cost (WikiText-2 perplexity, top-1 agreement, KL divergence).
+- Every ablation in the owner's brief is in scope, including FP8 (A6c) and chunked prefill (B11b); none is optional.
+- The repository is a portfolio piece: a reader can read the code without the blog, and the README and the blog post are written from the generated tables and figures only.
 
 Non-goals
 
@@ -142,7 +144,7 @@ Stage configurations (designer's call). Each stage has one cumulative configurat
 
 | Ladder | Base | Cumulative configuration of each stage |
 |---|---|---|
-| Track A | A2 (static KV cache + SDPA, BF16) | A3: base + compile. A4: A3 + CUDA Graphs. A5: A4 + all three Triton kernels. A6n: A5 with BF16 linears replaced by naive INT4. A6: A5 with BF16 linears replaced by Triton INT4. A6c: A5 with BF16 linears replaced by FP8. A7: A5 with 8-bit KV, and also A6 with 8-bit KV. A12: A5 + speculative decoding (BF16, gated on tokens), and also A6 + speculative decoding |
+| Track A | A2 (static KV cache + SDPA, BF16) | A3: base + compile. A4: A3 + CUDA Graphs. A5: A4 + all three Triton kernels. A6n: A5 with BF16 linears replaced by naive INT4. A6: A5 with BF16 linears replaced by Triton INT4. A6c: A5 with BF16 linears replaced by FP8. A7: A5 with 8-bit KV, and also A6 with 8-bit KV. A6p: A6 with the paged KV cache and Triton paged attention instead of the static cache. A12: A6p + speculative decoding (BF16 and INT4 target). Speculative decoding requires the paged cache, so the speedup of A12 is measured against A6p, its own baseline |
 | Track B | B8 (static KV cache + static batching, BF16) | B9: paged KV cache replaces static. B10: B9 + continuous batching + bucketed CUDA Graphs. B11a: B10 + prefix cache. B11b: B11a + chunked prefill. B-max: B11b with Triton INT4 linears and 8-bit KV |
 
 - The "largest batch in 8 GB" comparison is B8 against B-max.
@@ -166,7 +168,7 @@ Stage configurations (designer's call). Each stage has one cumulative configurat
 
 - `none` (A0): no cache; the whole sequence is recomputed for every generated token.
 - `static` (A1): pre-allocated `[layers, 2, max_batch, kv_heads, max_seq_len, head_dim]`, written in place at the sequence position, never by concatenation. A dynamic concatenate variant exists only as the comparison measurement for A1.
-- `paged` (B9 onward): one flat pool `[num_blocks, layers, 2, kv_heads, block_size, head_dim]`. Sequences own lists of block numbers ("block tables"); nothing is ever copied between blocks.
+- | `paged` (B9 onward): one flat pool `[layers, 2, num_blocks, block_size, kv_heads, head_dim]`. Sequences own lists of block numbers ("block tables"); nothing is ever copied between blocks.
 - Pool size (designer's call). The free VRAM is read with `torch.cuda.mem_get_info()` after all weights are on the GPU and after one warm-up forward pass of the largest batched step the configuration allows, so that the CUDA context, library workspaces and activation buffers are already allocated. The pool takes 85% of that reading and the remainder stays as headroom. The reading and the pool size in blocks are written into every paged result line.
 - `kv_dtype` `fp8` or `int8` changes the pool's element type. K and V are scaled per head before storage and scaled back when read.
 
@@ -317,7 +319,42 @@ Wave 4: external comparison, the full final run of every stage, the tables and f
 6. **One extra Triton kernel** (`paged_prefill_attn_triton.py`) is required for chunked prefill (7.3).
 7. **VRAM budgets use about 7.0 GiB free**, not 8 GB (section 3), so the "requests that fit in 8 GB" figures will come out lower than the brief's estimates of about 8 (BF16) and about 27 (INT4 weights + 8-bit KV).
 
-## 12. Left to the builder
+## 12. Code standard and deliverables (owner's additions)
+
+The owner's words: this is a resume project with a blog post and proper infographics; all ablations must be present; the code must be neat, clean and professional.
+
+Code standard, enforced by the project's own checks (`ruff` for lint and formatting, `pyright` for types, `pytest` for tests):
+
+- Every module, class and public function has a short docstring that says what it is for; comments explain why, not what.
+- Full type hints on every function signature. No untyped `dict` bags passed between modules where a small dataclass states the shape.
+- One purpose per file, no dead code, no commented-out code, no leftover debugging, no placeholder or "TODO" branches.
+- No defensive code for states that cannot happen, and no silent fallbacks: an unsupported configuration raises with a clear message.
+- Every numerical kernel is tested against a plain PyTorch reference; every scheduler and block-manager behaviour is tested with a focused test.
+- Shared style across files written by different subagents: the integrator runs the formatter and type check on the whole repository before each commit.
+
+Deliverables generated from the result files, never hand-edited:
+
+- Every chart named in the owner's brief (ten items, listed in section 13.1), as SVG and PNG, plus the Markdown tables for each stage matrix and the "what failed" table.
+- A README that states what the engine is, shows the main result table and chart, and contains the one-command reproduction block.
+- The inputs for the blog post: the tables, the figures, and the profiler traces.
+- `results/` is committed, so the repository shows the measurements even to someone without the GPU.
+
+### 12.1 Figures
+
+| # | Figure | Source result lines |
+|---|---|---|
+| 1 | Track A ladder: tokens/s for A0 to A12 with the measured BF16 and INT4 rooflines | `track_a.jsonl` + `hardware.json` |
+| 2 | Profiler traces of one decode step, A1 above A4 | `profile_step.py` output |
+| 3 | Per-operation time: eager, `torch.compile`, Triton, for the three fused operations | `track_a.jsonl` |
+| 4 | Speed against quality: tokens/s against WikiText-2 perplexity for BF16, FP8, INT4 variants, 8-bit KV, speculative decoding | `track_a.jsonl` |
+| 5 | VRAM packing: weights, wasted padding, live KV, for static BF16 and for the full configuration | `track_b.jsonl` |
+| 6 | Throughput and 99th percentile latency against concurrency (1 to 64): static batching, paged + continuous, vLLM | `track_b.jsonl` |
+| 7 | Inter-token latency over 200 decode steps with a 4K prompt arriving at step 80, with and without chunked prefill | `track_b.jsonl` |
+| 8 | TTFT for a cold prefix and for 50% and 90% prefix-cache hits | `track_b.jsonl` |
+| 9 | Speculative decoding: speedup for each lookahead K in each of the three domains | `track_a.jsonl` |
+| 10 | Architecture diagrams: INT4 unpacking in the kernel; paged block tables with the prefix-cache hash tree | Drawn by `viz/generate_blog_assets.py` from the code's constants |
+
+## 13. Left to the builder
 
 - Names of internal functions and classes, beyond the entry points named above.
 - Triton block sizes and numbers of warps, to be chosen by measurement on this GPU.
