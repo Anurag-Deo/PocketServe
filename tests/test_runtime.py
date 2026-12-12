@@ -2,15 +2,16 @@
 
 import json
 import multiprocessing
-import time
+from fcntl import LOCK_EX, LOCK_NB, flock
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Literal
 
 import pynvml
+import pytest
 
 from nano_infer.config import ModelConfig
-from nano_infer.runtime import ResultLine, gpu_lock, sample_gpu, write_result
+from nano_infer.runtime import LOCK_PATH, ResultLine, gpu_lock, sample_gpu, write_result
 
 
 def _line(track: Literal["A", "B"]) -> ResultLine:
@@ -28,10 +29,11 @@ def _line(track: Literal["A", "B"]) -> ResultLine:
     )
 
 
-def _hold_lock(ready: Connection) -> None:
+def _hold_lock(ready: Connection, release: Connection) -> None:
+    """Hold the GPU lock until the parent says so."""
     with gpu_lock():
         ready.send(True)
-        time.sleep(1)
+        release.recv()
 
 
 def test_bf16_weight_bytes_counts_tied_embedding_once() -> None:
@@ -82,30 +84,41 @@ def test_write_result_appends_to_track_file(tmp_path: Path) -> None:
     assert json.loads((results / "track_b.jsonl").read_text())["track"] == "B"
 
 
+def _can_take_lock_now() -> bool:
+    """Try to take the GPU lock without waiting."""
+    with LOCK_PATH.open("w") as handle:
+        try:
+            flock(handle, LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
 def test_gpu_lock_is_exclusive() -> None:
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
-    process = context.Process(target=_hold_lock, args=(child,))
+    # A one-way pipe is returned as (receiving end, sending end).
+    release_child, release = context.Pipe(duplex=False)
+    process = context.Process(target=_hold_lock, args=(child, release_child))
     process.start()
     try:
-        assert parent.poll(10)
+        assert parent.poll(60), "the helper process did not take the lock"
         assert parent.recv() is True
-        start = time.monotonic()
-        with gpu_lock():
-            elapsed = time.monotonic() - start
-        assert elapsed >= 0.8
+        assert not _can_take_lock_now()
+        release.send(True)
+        process.join(60)
+        assert process.exitcode == 0
     finally:
-        process.join(10)
         if process.is_alive():
             process.terminate()
-            process.join()
-    assert process.exitcode == 0
+        process.join()
+        child.close()
+        release.close()
+        release_child.close()
+    assert _can_take_lock_now()
 
 
-def test_sample_gpu_reads_clock_power_temperature(monkeypatch: object) -> None:
-    import pytest
-
-    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+def test_sample_gpu_reads_clock_power_temperature(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
