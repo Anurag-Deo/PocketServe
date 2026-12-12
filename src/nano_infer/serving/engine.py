@@ -1,0 +1,444 @@
+"""Inference engine joining request scheduling, KV caches, and model execution."""
+
+import math
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from itertools import pairwise
+from pathlib import Path
+
+import torch
+from torch import Tensor
+
+from nano_infer.config import EngineConfig, ModelConfig
+from nano_infer.hub import resolve_model_dir
+from nano_infer.model.attention import AttentionPlan
+from nano_infer.model.kv_cache import KVCache, NoKVCache, StaticKVCache
+from nano_infer.model.paged_cache import PagedKVCache
+from nano_infer.model.qwen3 import ModelOptions, Qwen3Model
+from nano_infer.runtime import StepTimer
+from nano_infer.serving.block_manager import BlockManager
+from nano_infer.serving.cuda_graph import DecodeGraphRunner
+from nano_infer.serving.request import Request
+from nano_infer.serving.sampling import SamplingParams, sample
+from nano_infer.serving.scheduler import Scheduler
+from nano_infer.weights import load_weights
+
+_DEFAULT_SAMPLING = SamplingParams()
+
+
+def default_calibration_prompts() -> tuple[Sequence[int], ...]:
+    """Calibrate AWQ weights on the first two oracle prompts and the 1,024-token Track A prompt."""
+    from benchmarks.workloads import track_a_prompt
+    from nano_infer.eval.correctness import load_oracle
+
+    return (*load_oracle(Path("results")).prompts[:2], track_a_prompt(1024))
+
+
+@dataclass(frozen=True)
+class Generation:
+    """Generated tokens and request-local latency measurements."""
+
+    request_id: int
+    token_ids: list[int]
+    finish_reason: str
+    ttft_ms: float
+    itl_ms: list[float]
+
+
+@dataclass(frozen=True)
+class KvStats:
+    """Peak live KV allocation and prefix-cache lookup statistics."""
+
+    num_blocks: int
+    allocated_slots: int
+    live_tokens: int
+    wasted_pct: float
+    cache_hit_pct: float | None
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """One generation run and its timing and memory measurements."""
+
+    generations: list[Generation]
+    step_gpu_ms: list[float]
+    scheduler_ms: list[float]
+    peak_memory_bytes: int
+    kv: KvStats
+    num_waiting_at_end: int
+    e2e_p99_ms: float = 0.0
+    pool_free_vram_mb: float | None = None
+
+
+@dataclass
+class _Step:
+    requests: list[Request]
+    input_ids: Tensor
+    positions: Tensor
+    plan: AttentionPlan
+    end_positions: list[int]
+    padding_rows: list[int]
+
+
+class LLMEngine:
+    """Load one model and execute requests with the configured scheduler."""
+
+    def __init__(
+        self,
+        config: EngineConfig,
+        eos_ids: frozenset[int],
+        device: torch.device | None = None,
+        calibration_prompts: Sequence[Sequence[int]] | None = None,
+    ) -> None:
+        config.validate()
+        if config.chunked_prefill or config.spec_decode:
+            raise ValueError(
+                "chunked_prefill and spec_decode require their dedicated implementations"
+            )
+        if config.kv_dtype != "bf16":
+            raise ValueError("8-bit KV cache is not implemented")
+        if (
+            config.max_batch_size < 1
+            or config.max_seq_len < 1
+            or config.block_size < 1
+            or not 0 < config.kv_pool_fraction <= 1
+        ):
+            raise ValueError(
+                "max_batch_size, max_seq_len, block_size, and kv_pool_fraction must be positive"
+            )
+        self.config = config
+        self.eos_ids = eos_ids
+        self.device = device or torch.device("cuda")
+        if self.device.type != "cuda":
+            raise ValueError("LLMEngine requires a CUDA device")
+        model_dir = resolve_model_dir(config.model_id)
+        self.model_config = ModelConfig.from_pretrained(model_dir)
+        weights = load_weights(model_dir, self.device)
+        options = ModelOptions.from_engine(config)
+        if config.int4_method == "awq" and config.quant.startswith("int4"):
+            prompts = (
+                default_calibration_prompts()
+                if calibration_prompts is None
+                else calibration_prompts
+            )
+            options = replace(options, calibration_prompts=tuple(prompts))
+        self.model = Qwen3Model(self.model_config, weights, options).eval()
+        del weights
+        self.pool_free_vram_mb: float | None = None
+        self.blocks: BlockManager | None = None
+        if config.kv_cache == "paged":
+            self._warmup_paged()
+            torch.cuda.synchronize(self.device)
+            free, _ = torch.cuda.mem_get_info(self.device)
+            self.pool_free_vram_mb = free / (1024 * 1024)
+            per_block = self.model_config.kv_bytes_per_token * config.block_size
+            num_blocks = int(free * config.kv_pool_fraction) // per_block
+            if num_blocks < 1:
+                raise ValueError("kv_pool_fraction leaves no room for a KV block")
+            self.cache: KVCache = PagedKVCache(
+                self.model_config, self.device, num_blocks, block_size=config.block_size
+            )
+            self.blocks = BlockManager(num_blocks, config.block_size, config.prefix_cache)
+        elif config.kv_cache in ("static", "static_cat"):
+            self.cache = StaticKVCache(
+                self.model_config,
+                self.device,
+                config.max_batch_size,
+                config.max_seq_len,
+                concat=config.kv_cache == "static_cat",
+            )
+        else:
+            self.cache = NoKVCache()
+        self.graph: DecodeGraphRunner | None = None
+        if config.cuda_graph:
+            if config.kv_cache in ("none", "static_cat"):
+                raise ValueError("cuda_graph requires a preallocated static or paged cache")
+            self.graph = DecodeGraphRunner(
+                self.model,
+                self.cache,
+                config.max_batch_size,
+                math.ceil(config.max_seq_len / config.block_size),
+                self.device,
+            )
+            self.graph.capture_all()
+            self.cache.reset()
+
+    def _warmup_paged(self) -> None:
+        """Initialize CUDA kernels and workspaces before sizing the pool."""
+        lengths = [self.config.max_seq_len, *([1] * self.config.max_batch_size)]
+        size = len(lengths)
+        count = sum(lengths)
+        blocks_per_row = [math.ceil(length / self.config.block_size) for length in lengths]
+        width = max(blocks_per_row)
+        tables: list[list[int]] = []
+        slots: list[int] = []
+        positions: list[int] = []
+        offsets = [0]
+        next_block = 0
+        for length, num_blocks in zip(lengths, blocks_per_row, strict=True):
+            table = list(range(next_block, next_block + num_blocks))
+            tables.append(table + [0] * (width - num_blocks))
+            slots.extend(next_block * self.config.block_size + index for index in range(length))
+            positions.extend(range(length))
+            offsets.append(offsets[-1] + length)
+            next_block += num_blocks
+        cache = PagedKVCache(
+            self.model_config, self.device, next_block, block_size=self.config.block_size
+        )
+        ids = torch.zeros(count, dtype=torch.int64, device=self.device)
+        plan = AttentionPlan(
+            torch.zeros(size, dtype=torch.int64, device=self.device),
+            torch.tensor(lengths, dtype=torch.int64, device=self.device),
+            torch.tensor(offsets, dtype=torch.int64, device=self.device),
+            torch.tensor(
+                [offset - 1 for offset in offsets[1:]], dtype=torch.int64, device=self.device
+            ),
+            block_tables=torch.tensor(tables, dtype=torch.int32, device=self.device),
+            slot_mapping=torch.tensor(slots, dtype=torch.int64, device=self.device),
+            is_decode=all(length == 1 for length in lengths),
+        )
+        with torch.inference_mode():
+            self.model(
+                ids, torch.tensor(positions, dtype=torch.int64, device=self.device), plan, cache
+            )
+        torch.cuda.synchronize(self.device)
+
+    def _prepare(self, requests: list[Request]) -> _Step:
+        ids: list[int] = []
+        positions: list[int] = []
+        pasts: list[int] = []
+        lengths: list[int] = []
+        offsets = [0]
+        logit_positions: list[int] = []
+        slots: list[int] = []
+        tables: list[list[int]] = []
+        end_positions: list[int] = []
+        pad_width = 0
+        if self.config.scheduler == "static":
+            pad_width = max(
+                len(request.prompt_ids) + len(request.output_ids) - request.computed_tokens
+                for request in requests
+            )
+        max_context = max(
+            self.config.max_seq_len,
+            max(request.computed_tokens + pad_width for request in requests),
+        )
+        table_width = math.ceil(max_context / self.config.block_size)
+        for request in requests:
+            tokens = request.prompt_ids + request.output_ids
+            start = 0 if self.config.kv_cache == "none" else request.computed_tokens
+            new = tokens[start:]
+            if not new:
+                raise RuntimeError("scheduled request has no uncomputed tokens")
+            ids.extend(new)
+            positions.extend(range(start, len(tokens)))
+            logit_positions.append(len(ids) - 1)
+            padding = max(0, pad_width - len(new))
+            ids.extend([0] * padding)
+            positions.extend([0] * padding)
+            pasts.append(start)
+            lengths.append(len(new) + padding)
+            offsets.append(len(ids))
+            end_positions.append(len(tokens))
+            if self.blocks is not None:
+                mapping = self.blocks.slot_mapping(request.request_id, start, len(new))
+                reusable = self.blocks.computed_prefix(request.request_id)
+                slots.extend(-1 if start + i < reusable else slot for i, slot in enumerate(mapping))
+                slots.extend([-1] * padding)
+                table = self.blocks.block_table(request.request_id)
+                tables.append(table + [0] * (table_width - len(table)))
+
+        def tensor(values: list[int], dtype: torch.dtype = torch.int64) -> Tensor:
+            return torch.tensor(values, dtype=dtype, device=self.device)
+
+        decode = all(n == 1 for n in lengths) and self.config.kv_cache != "none"
+        plan = AttentionPlan(
+            tensor(pasts),
+            tensor(lengths),
+            tensor(offsets),
+            tensor(logit_positions),
+            cache_rows=tensor([r.cache_row for r in requests])
+            if isinstance(self.cache, StaticKVCache)
+            else None,
+            block_tables=torch.tensor(tables, dtype=torch.int32, device=self.device)
+            if self.blocks is not None
+            else None,
+            slot_mapping=tensor(slots) if self.blocks is not None else None,
+            is_decode=decode,
+        )
+        used_rows = {r.cache_row for r in requests}
+        padding_rows = [row for row in range(self.config.max_batch_size) if row not in used_rows]
+        return _Step(requests, tensor(ids), tensor(positions), plan, end_positions, padding_rows)
+
+    def _timed_step(
+        self, scheduler: Scheduler, step: int, timer: StepTimer
+    ) -> tuple[_Step | None, Tensor | None]:
+        prepared: _Step | None = None
+
+        def host() -> _Step | None:
+            nonlocal prepared
+            running = scheduler.schedule(step)
+            for request in running.copy():
+                if len(request.prompt_ids) + len(request.output_ids) >= self.config.max_seq_len:
+                    request.finish_reason = "length"
+                    scheduler.finish(request)
+                    running.remove(request)
+            prepared = self._prepare(running) if running else None
+            return prepared
+
+        def forward() -> Tensor | None:
+            if prepared is None:
+                return None
+            if self.graph is not None and prepared.plan.is_decode:
+                return self.graph.run(
+                    prepared.input_ids, prepared.positions, prepared.plan, prepared.padding_rows
+                )
+            return self.model(prepared.input_ids, prepared.positions, prepared.plan, self.cache)
+
+        return timer.measure(host, forward)
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompts: Sequence[Sequence[int]],
+        params: SamplingParams | Sequence[SamplingParams] = _DEFAULT_SAMPLING,
+        arrival_steps: Sequence[int] | None = None,
+        warmup_steps: int = 0,
+    ) -> RunResult:
+        """Generate responses for arrival-ordered prompts and return measurements."""
+        if warmup_steps < 0:
+            raise ValueError("warmup_steps must be nonnegative")
+        if warmup_steps and prompts:
+            self.generate([prompts[0]], SamplingParams(max_new_tokens=warmup_steps))
+        parameters = [params] * len(prompts) if isinstance(params, SamplingParams) else list(params)
+        arrivals = [0] * len(prompts) if arrival_steps is None else list(arrival_steps)
+        if len(parameters) != len(prompts) or len(arrivals) != len(prompts):
+            raise ValueError("params and arrival_steps must match prompts")
+        scheduler = Scheduler(self.blocks, self.config)
+        initial_stats = self.blocks.cache_stats() if self.blocks is not None else None
+        requests = [
+            Request(i, list(prompt), parameters[i], arrivals[i]) for i, prompt in enumerate(prompts)
+        ]
+        for request in requests:
+            scheduler.add(request)
+        self.cache.reset() if self.blocks is None else None
+        timer = StepTimer()
+        generator = torch.Generator(device=self.device)
+        generator.manual_seed(0)
+        token_times: dict[int, list[int]] = {r.request_id: [] for r in requests}
+        arrival_times: dict[int, int] = {}
+        peak_allocated = peak_live = 0
+        torch.cuda.reset_peak_memory_stats(self.device)
+        step = 0
+        while scheduler.waiting or scheduler.running:
+            now = time.perf_counter_ns()
+            for request in requests:
+                if request.arrival_step <= step and request.request_id not in arrival_times:
+                    arrival_times[request.request_id] = now
+
+            prepared, logits = self._timed_step(scheduler, step, timer)
+            if prepared is None or logits is None:
+                step += 1
+                continue
+            if self.blocks is not None:
+                for request, end in zip(prepared.requests, prepared.end_positions, strict=True):
+                    self.blocks.mark_computed(request.request_id, end)
+                allocated, live = self.blocks.allocated_slots(), self.blocks.live_tokens()
+            elif isinstance(self.cache, StaticKVCache):
+                allocated = self.config.max_batch_size * self.config.max_seq_len
+                live = sum(r.computed_tokens for r in scheduler.reserved_batch) + sum(
+                    end - request.computed_tokens
+                    for request, end in zip(prepared.requests, prepared.end_positions, strict=True)
+                )
+            else:
+                allocated = live = 0
+            if allocated > peak_allocated or (allocated == peak_allocated and live > peak_live):
+                peak_allocated, peak_live = allocated, live
+            samples = [
+                sample(logits[i : i + 1], request.params, generator)
+                for i, request in enumerate(prepared.requests)
+            ]
+            tokens = torch.cat(samples).tolist()
+            stamp = time.perf_counter_ns()
+            for request, end, token in zip(
+                prepared.requests, prepared.end_positions, tokens, strict=True
+            ):
+                request.computed_tokens = end
+                request.output_ids.append(token)
+                request.token_steps.append(step)
+                token_times[request.request_id].append(stamp)
+                if token in self.eos_ids:
+                    request.finish_reason = "stop"
+                elif (
+                    len(request.output_ids) >= request.params.max_new_tokens
+                    or len(request.prompt_ids) + len(request.output_ids) >= self.config.max_seq_len
+                ):
+                    request.finish_reason = "length"
+                if request.finish_reason is not None:
+                    scheduler.finish(request)
+            step += 1
+        scheduler.release_batch()
+        gpu_ms = timer.gpu_ms()
+        generations = []
+        latencies = []
+        for request in requests:
+            times = token_times[request.request_id]
+            gaps = [(b - a) / 1e6 for a, b in pairwise(times)]
+            ttft = (times[0] - arrival_times[request.request_id]) / 1e6 if times else 0.0
+            generations.append(
+                Generation(
+                    request.request_id,
+                    request.output_ids,
+                    request.finish_reason or "length",
+                    ttft,
+                    gaps,
+                )
+            )
+            latencies.append(sum(gaps))
+        stats = self.blocks.cache_stats() if self.blocks is not None else None
+        queries = (
+            stats.queried_blocks - initial_stats.queried_blocks
+            if stats is not None and initial_stats is not None
+            else 0
+        )
+        hits = (
+            stats.hit_blocks - initial_stats.hit_blocks
+            if stats is not None and initial_stats is not None
+            else 0
+        )
+        hit_pct = 100 * hits / queries if queries else None
+        kv = KvStats(
+            self.cache.num_blocks if isinstance(self.cache, PagedKVCache) else 0,
+            peak_allocated,
+            peak_live,
+            100 * (peak_allocated - peak_live) / peak_allocated if peak_allocated else 0.0,
+            hit_pct,
+        )
+        latencies.sort()
+        rank = (len(latencies) - 1) * 0.99
+        lower = math.floor(rank)
+        e2e = (
+            latencies[lower] + (latencies[math.ceil(rank)] - latencies[lower]) * (rank - lower)
+            if latencies
+            else 0.0
+        )
+        return RunResult(
+            generations,
+            gpu_ms,
+            timer.host_ms(),
+            torch.cuda.max_memory_allocated(self.device),
+            kv,
+            len(scheduler.waiting),
+            e2e,
+            self.pool_free_vram_mb,
+        )
+
+    def max_concurrent_requests(self, prompt_len: int, gen_len: int) -> int:
+        """Return the configured capacity for sequences of the specified lengths."""
+        if prompt_len < 1 or gen_len < 0 or prompt_len + gen_len > self.config.max_seq_len:
+            raise ValueError("requested sequence length is outside max_seq_len")
+        if self.blocks is None:
+            return 1 if self.config.scheduler == "single" else self.config.max_batch_size
+        blocks_per_request = math.ceil((prompt_len + gen_len) / self.config.block_size)
+        return min(self.config.max_batch_size, self.blocks.num_free_blocks // blocks_per_request)

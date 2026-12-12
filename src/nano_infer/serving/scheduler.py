@@ -1,0 +1,129 @@
+"""Arrival-ordered static and iteration-level continuous scheduling."""
+
+from collections.abc import Callable
+
+from nano_infer.config import EngineConfig
+from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
+from nano_infer.serving.request import Request, RequestState
+
+
+class Scheduler:
+    """Schedule requests and paged blocks.
+
+    Without chunked prefill, continuous scheduling admits at most one waiting
+    prefill per step, alongside the running requests' decode tokens.
+    """
+
+    def __init__(
+        self,
+        blocks: BlockManager | None,
+        config: EngineConfig,
+        free_blocks: Callable[[], int] | None = None,
+    ) -> None:
+        self.blocks = blocks
+        self.config = config
+        self.free_blocks = free_blocks
+        self.waiting: list[Request] = []
+        self.running: list[Request] = []
+        self._batch: list[Request] = []
+
+    def add(self, request: Request) -> None:
+        """Enqueue a valid request in arrival order."""
+        if not request.prompt_ids:
+            raise ValueError("prompt must not be empty")
+        if len(request.prompt_ids) > self.config.max_seq_len:
+            raise ValueError("prompt exceeds max_seq_len")
+        if request.arrival_step < 0:
+            raise ValueError("arrival_step must be nonnegative")
+        self.waiting.append(request)
+        self.waiting.sort(key=lambda r: (r.arrival_step, r.request_id))
+
+    def _preempt(self, request: Request) -> None:
+        assert self.blocks is not None
+        self.blocks.free(request.request_id)
+        self.running.remove(request)
+        request.state = RequestState.WAITING
+        request.computed_tokens = request.allocated_tokens = 0
+        request.cache_row = -1
+        self.waiting.insert(0, request)
+
+    def schedule(self, step: int) -> list[Request]:
+        """Prepare the next running set, preempting the newest on KV pressure."""
+        continuous = self.config.scheduler == "continuous"
+        if self._batch and not continuous:
+            if any(r.state != RequestState.FINISHED for r in self._batch):
+                if self.blocks is not None:
+                    for request in self.running:
+                        tokens = request.prompt_ids + request.output_ids
+                        self.blocks.append_tokens(
+                            request.request_id, tokens[request.allocated_tokens :]
+                        )
+                        request.allocated_tokens = len(tokens)
+                return [r for r in self._batch if r.state == RequestState.RUNNING]
+            for r in self._batch:
+                if self.blocks is not None:
+                    self.blocks.free(r.request_id)
+            self._batch.clear()
+        if continuous and self.blocks is not None:
+            for request in list(self.running):
+                if request not in self.running:
+                    continue
+                tokens = request.prompt_ids + request.output_ids
+                pending = tokens[request.allocated_tokens :]
+                while pending:
+                    try:
+                        self.blocks.append_tokens(request.request_id, pending)
+                        request.allocated_tokens = len(tokens)
+                        break
+                    except OutOfBlocksError:
+                        victim = self.running[-1]
+                        self._preempt(victim)
+                        if victim is request:
+                            break
+        limit = 1 if self.config.scheduler == "single" else self.config.max_batch_size
+        used_rows = {r.cache_row for r in self.running}
+        while self.waiting and len(self.running) < limit:
+            request = self.waiting[0]
+            if request.arrival_step > step:
+                break
+            tokens = request.prompt_ids + request.output_ids
+            if self.blocks is not None:
+                try:
+                    self.blocks.allocate(request.request_id, tokens)
+                    reusable = self.blocks.computed_prefix(request.request_id)
+                    # The final token must be evaluated to produce logits.
+                    request.computed_tokens = min(reusable, len(tokens) - 1)
+                except OutOfBlocksError:
+                    if not self.running and not self.blocks.can_allocate(len(tokens)):
+                        raise ValueError("request exceeds available KV block capacity") from None
+                    break
+            self.waiting.pop(0)
+            request.allocated_tokens = len(tokens)
+            request.cache_row = next(i for i in range(limit) if i not in used_rows)
+            used_rows.add(request.cache_row)
+            request.state = RequestState.RUNNING
+            self.running.append(request)
+            if not continuous:
+                self._batch.append(request)
+            elif not self.config.chunked_prefill:
+                break
+        return self.running.copy()
+
+    @property
+    def reserved_batch(self) -> list[Request]:
+        """Return the current static batch, including finished rows."""
+        return self._batch.copy()
+
+    def release_batch(self) -> None:
+        """Release the final static batch after all of its requests finish."""
+        if self.blocks is not None:
+            for request in self._batch:
+                self.blocks.free(request.request_id)
+        self._batch.clear()
+
+    def finish(self, request: Request) -> None:
+        """Finish a request, releasing continuous-batch blocks immediately."""
+        request.state = RequestState.FINISHED
+        self.running.remove(request)
+        if self.config.scheduler == "continuous" and self.blocks is not None:
+            self.blocks.free(request.request_id)

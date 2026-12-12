@@ -26,6 +26,7 @@ class _Sequence:
     verified: int = 0
     computed: int = 0
     published: int = 0
+    reused_prefix: int = 0
 
 
 def _hash_block(parent: bytes, tokens: Sequence[int]) -> bytes:
@@ -99,7 +100,13 @@ class BlockManager:
             self._remember(sequence.blocks[index], sequence.hashes[index])
             sequence.published += 1
 
-    def _extend(self, sequence: _Sequence, token_ids: Sequence[int], cacheable: bool) -> None:
+    def _extend(
+        self,
+        sequence: _Sequence,
+        token_ids: Sequence[int],
+        cacheable: bool,
+        allocation: bool = False,
+    ) -> None:
         tokens = list(token_ids)
         size = self._block_size
         old_len = len(sequence.tokens)
@@ -144,6 +151,14 @@ class BlockManager:
         if misses > self.num_free_blocks - len(reserved):
             raise OutOfBlocksError("not enough KV blocks")
 
+        if allocation:
+            for _, chunk, cached in new_blocks:
+                if cached is None or len(chunk) != size:
+                    break
+                sequence.reused_prefix += size
+            sequence.computed = sequence.reused_prefix
+            sequence.published = sequence.reused_prefix // size
+
         for block in reserved:
             del self._cached_free[block]
         for _, _, cached in new_blocks:
@@ -162,7 +177,7 @@ class BlockManager:
         if seq_id in self._sequences:
             raise ValueError(f"sequence {seq_id} already exists")
         sequence = _Sequence()
-        self._extend(sequence, token_ids, cacheable=True)
+        self._extend(sequence, token_ids, cacheable=True, allocation=True)
         self._sequences[seq_id] = sequence
         return sequence.blocks.copy()
 
@@ -228,6 +243,10 @@ class BlockManager:
     def block_table(self, seq_id: int) -> list[int]:
         """Return a copy of the sequence's physical block table."""
         return self._sequences[seq_id].blocks.copy()
+
+    def computed_prefix(self, seq_id: int) -> int:
+        """Return the contiguous, already-computed prefix reused at allocation."""
+        return self._sequences[seq_id].reused_prefix
 
     def slot_mapping(self, seq_id: int, start: int, num_tokens: int) -> list[int]:
         """Map a range of live tokens to flat KV pool slot numbers."""

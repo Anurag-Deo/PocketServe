@@ -6,6 +6,39 @@ import nano_infer.serving.block_manager as block_manager
 from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
 
 
+def test_computed_prefix_only_counts_contiguous_reused_computed_blocks() -> None:
+    manager = BlockManager(400, 16, prefix_cache=True)
+    shared = list(range(1500))
+    manager.allocate(1, [*shared, 3000])
+    assert manager.computed_prefix(1) == 0
+    manager.allocate(2, [*shared, 3001])
+    assert manager.computed_prefix(2) == 0
+    manager.mark_computed(1, len(shared) + 1)
+    manager.allocate(3, [*shared, 3002])
+    assert manager.computed_prefix(3) == 1488
+    manager.free(3)
+    manager.allocate(3, [*shared, 3003])
+    assert manager.computed_prefix(3) == 1488
+
+
+def test_computed_prefix_is_zero_when_cache_disabled() -> None:
+    manager = BlockManager(4, 4)
+    manager.allocate(1, [1, 2, 3, 4])
+    manager.mark_computed(1, 4)
+    manager.allocate(2, [1, 2, 3, 4])
+    assert manager.computed_prefix(2) == 0
+
+
+def test_computed_prefix_stays_fixed_after_empty_allocation() -> None:
+    manager = BlockManager(3, 2, prefix_cache=True)
+    manager.allocate(1, [1, 2])
+    manager.mark_computed(1, 2)
+    manager.allocate(2, [])
+    assert manager.computed_prefix(2) == 0
+    manager.append_tokens(2, [1, 2])
+    assert manager.computed_prefix(2) == 0
+
+
 def test_allocate_rounds_up_to_whole_blocks() -> None:
     manager = BlockManager(4, 16)
     table = manager.allocate(1, list(range(33)))
