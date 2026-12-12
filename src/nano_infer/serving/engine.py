@@ -3,7 +3,7 @@
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -44,6 +44,7 @@ class Generation:
     finish_reason: str
     ttft_ms: float
     itl_ms: list[float]
+    token_steps: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,9 @@ class RunResult:
     num_waiting_at_end: int
     e2e_p99_ms: float = 0.0
     pool_free_vram_mb: float | None = None
+    step_logits: dict[int, Tensor] = field(default_factory=dict)
+    decode_step_gpu_ms: list[float] = field(default_factory=list)
+    prefill_step_gpu_ms: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -92,12 +96,10 @@ class LLMEngine:
         calibration_prompts: Sequence[Sequence[int]] | None = None,
     ) -> None:
         config.validate()
-        if config.chunked_prefill or config.spec_decode:
-            raise ValueError(
-                "chunked_prefill and spec_decode require their dedicated implementations"
-            )
-        if config.kv_dtype != "bf16":
-            raise ValueError("8-bit KV cache is not implemented")
+        if config.spec_decode:
+            raise ValueError("spec_decode requires its dedicated implementation")
+        if config.chunked_prefill and config.max_num_batched_tokens < 1:
+            raise ValueError("max_num_batched_tokens must be positive for chunked_prefill")
         if (
             config.max_batch_size < 1
             or config.max_seq_len < 1
@@ -108,6 +110,11 @@ class LLMEngine:
                 "max_batch_size, max_seq_len, block_size, and kv_pool_fraction must be positive"
             )
         self.config = config
+        self.kv_dtype = {
+            "bf16": torch.bfloat16,
+            "fp8": torch.float8_e4m3fn,
+            "int8": torch.int8,
+        }[config.kv_dtype]
         self.eos_ids = eos_ids
         self.device = device or torch.device("cuda")
         if self.device.type != "cuda":
@@ -132,12 +139,29 @@ class LLMEngine:
             torch.cuda.synchronize(self.device)
             free, _ = torch.cuda.mem_get_info(self.device)
             self.pool_free_vram_mb = free / (1024 * 1024)
-            per_block = self.model_config.kv_bytes_per_token * config.block_size
-            num_blocks = int(free * config.kv_pool_fraction) // per_block
+            bytes_per_head = self.model_config.head_dim * (
+                2 if config.kv_dtype == "bf16" else 1
+            ) + (2 if config.kv_dtype == "int8" else 0)
+            per_block = (
+                self.model_config.num_layers
+                * 2
+                * config.block_size
+                * self.model_config.num_kv_heads
+                * bytes_per_head
+            )
+            requested = int(free * config.kv_pool_fraction)
+            num_blocks = requested // per_block
             if num_blocks < 1:
-                raise ValueError("kv_pool_fraction leaves no room for a KV block")
+                raise ValueError(
+                    f"kv_pool_fraction leaves no room for a KV block: free {free} bytes, "
+                    f"requested {requested} bytes, block {per_block} bytes"
+                )
             self.cache: KVCache = PagedKVCache(
-                self.model_config, self.device, num_blocks, block_size=config.block_size
+                self.model_config,
+                self.device,
+                num_blocks,
+                dtype=self.kv_dtype,
+                block_size=config.block_size,
             )
             self.blocks = BlockManager(num_blocks, config.block_size, config.prefix_cache)
         elif config.kv_cache in ("static", "static_cat"):
@@ -166,7 +190,12 @@ class LLMEngine:
 
     def _warmup_paged(self) -> None:
         """Initialize CUDA kernels and workspaces before sizing the pool."""
-        lengths = [self.config.max_seq_len, *([1] * self.config.max_batch_size)]
+        if self.config.chunked_prefill:
+            decoders = min(self.config.max_batch_size - 1, self.config.max_num_batched_tokens - 1)
+            prefill = min(self.config.max_seq_len, self.config.max_num_batched_tokens - decoders)
+            lengths = [prefill, *([1] * decoders)]
+        else:
+            lengths = [self.config.max_seq_len, *([1] * self.config.max_batch_size)]
         size = len(lengths)
         count = sum(lengths)
         blocks_per_row = [math.ceil(length / self.config.block_size) for length in lengths]
@@ -184,7 +213,11 @@ class LLMEngine:
             offsets.append(offsets[-1] + length)
             next_block += num_blocks
         cache = PagedKVCache(
-            self.model_config, self.device, next_block, block_size=self.config.block_size
+            self.model_config,
+            self.device,
+            next_block,
+            dtype=self.kv_dtype,
+            block_size=self.config.block_size,
         )
         ids = torch.zeros(count, dtype=torch.int64, device=self.device)
         plan = AttentionPlan(
@@ -225,22 +258,38 @@ class LLMEngine:
             max(request.computed_tokens + pad_width for request in requests),
         )
         table_width = math.ceil(max_context / self.config.block_size)
+        decoders = {
+            r.request_id
+            for r in requests
+            if r.output_ids and r.computed_tokens == len(r.prompt_ids) + len(r.output_ids) - 1
+        }
+        remaining = self.config.max_num_batched_tokens - len(decoders)
+        selected: list[Request] = []
         for request in requests:
             tokens = request.prompt_ids + request.output_ids
             start = 0 if self.config.kv_cache == "none" else request.computed_tokens
-            new = tokens[start:]
-            if not new:
+            count = len(tokens) - start
+            if count <= 0:
                 raise RuntimeError("scheduled request has no uncomputed tokens")
+            if self.config.chunked_prefill and request.request_id not in decoders:
+                count = min(count, remaining)
+                remaining -= count
+                if count == 0:
+                    continue
+            end = start + count
+            new = tokens[start:end]
+            selected.append(request)
             ids.extend(new)
-            positions.extend(range(start, len(tokens)))
-            logit_positions.append(len(ids) - 1)
+            positions.extend(range(start, end))
+            if end == len(tokens):
+                logit_positions.append(len(ids) - 1)
             padding = max(0, pad_width - len(new))
             ids.extend([0] * padding)
             positions.extend([0] * padding)
             pasts.append(start)
             lengths.append(len(new) + padding)
             offsets.append(len(ids))
-            end_positions.append(len(tokens))
+            end_positions.append(end)
             if self.blocks is not None:
                 mapping = self.blocks.slot_mapping(request.request_id, start, len(new))
                 reusable = self.blocks.computed_prefix(request.request_id)
@@ -252,13 +301,13 @@ class LLMEngine:
         def tensor(values: list[int], dtype: torch.dtype = torch.int64) -> Tensor:
             return torch.tensor(values, dtype=dtype, device=self.device)
 
-        decode = all(n == 1 for n in lengths) and self.config.kv_cache != "none"
+        decode = all(r.request_id in decoders for r in selected) and self.config.kv_cache != "none"
         plan = AttentionPlan(
             tensor(pasts),
             tensor(lengths),
             tensor(offsets),
             tensor(logit_positions),
-            cache_rows=tensor([r.cache_row for r in requests])
+            cache_rows=tensor([r.cache_row for r in selected])
             if isinstance(self.cache, StaticKVCache)
             else None,
             block_tables=torch.tensor(tables, dtype=torch.int32, device=self.device)
@@ -267,9 +316,9 @@ class LLMEngine:
             slot_mapping=tensor(slots) if self.blocks is not None else None,
             is_decode=decode,
         )
-        used_rows = {r.cache_row for r in requests}
+        used_rows = {r.cache_row for r in selected}
         padding_rows = [row for row in range(self.config.max_batch_size) if row not in used_rows]
-        return _Step(requests, tensor(ids), tensor(positions), plan, end_positions, padding_rows)
+        return _Step(selected, tensor(ids), tensor(positions), plan, end_positions, padding_rows)
 
     def _timed_step(
         self, scheduler: Scheduler, step: int, timer: StepTimer
@@ -290,7 +339,12 @@ class LLMEngine:
         def forward() -> Tensor | None:
             if prepared is None:
                 return None
-            if self.graph is not None and prepared.plan.is_decode:
+            if (
+                self.graph is not None
+                and prepared.plan.is_decode
+                and self.graph.buckets
+                and len(prepared.requests) <= max(self.graph.buckets)
+            ):
                 return self.graph.run(
                     prepared.input_ids, prepared.positions, prepared.plan, prepared.padding_rows
                 )
@@ -305,17 +359,26 @@ class LLMEngine:
         params: SamplingParams | Sequence[SamplingParams] = _DEFAULT_SAMPLING,
         arrival_steps: Sequence[int] | None = None,
         warmup_steps: int = 0,
+        return_logits: bool = False,
+        max_concurrency: int | None = None,
     ) -> RunResult:
         """Generate responses for arrival-ordered prompts and return measurements."""
         if warmup_steps < 0:
             raise ValueError("warmup_steps must be nonnegative")
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
         if warmup_steps and prompts:
             self.generate([prompts[0]], SamplingParams(max_new_tokens=warmup_steps))
         parameters = [params] * len(prompts) if isinstance(params, SamplingParams) else list(params)
         arrivals = [0] * len(prompts) if arrival_steps is None else list(arrival_steps)
         if len(parameters) != len(prompts) or len(arrivals) != len(prompts):
             raise ValueError("params and arrival_steps must match prompts")
-        scheduler = Scheduler(self.blocks, self.config)
+        scheduler_config = self.config
+        if max_concurrency is not None:
+            scheduler_config = replace(
+                self.config, max_batch_size=min(max_concurrency, self.config.max_batch_size)
+            )
+        scheduler = Scheduler(self.blocks, scheduler_config)
         initial_stats = self.blocks.cache_stats() if self.blocks is not None else None
         requests = [
             Request(i, list(prompt), parameters[i], arrivals[i]) for i, prompt in enumerate(prompts)
@@ -327,6 +390,11 @@ class LLMEngine:
         generator = torch.Generator(device=self.device)
         generator.manual_seed(0)
         token_times: dict[int, list[int]] = {r.request_id: [] for r in requests}
+        recorded_logits: dict[int, list[Tensor]] = (
+            {r.request_id: [] for r in requests} if return_logits else {}
+        )
+        decode_steps: list[int] = []
+        prefill_steps: list[int] = []
         arrival_times: dict[int, int] = {}
         peak_allocated = peak_live = 0
         torch.cuda.reset_peak_memory_stats(self.device)
@@ -341,6 +409,10 @@ class LLMEngine:
             if prepared is None or logits is None:
                 step += 1
                 continue
+            if prepared.plan.is_decode:
+                decode_steps.append(step)
+            else:
+                prefill_steps.append(step)
             if self.blocks is not None:
                 for request, end in zip(prepared.requests, prepared.end_positions, strict=True):
                     self.blocks.mark_computed(request.request_id, end)
@@ -355,16 +427,24 @@ class LLMEngine:
                 allocated = live = 0
             if allocated > peak_allocated or (allocated == peak_allocated and live > peak_live):
                 peak_allocated, peak_live = allocated, live
+            ready = [
+                request
+                for request, end in zip(prepared.requests, prepared.end_positions, strict=True)
+                if end == len(request.prompt_ids) + len(request.output_ids)
+            ]
             samples = [
                 sample(logits[i : i + 1], request.params, generator)
-                for i, request in enumerate(prepared.requests)
+                for i, request in enumerate(ready)
             ]
-            tokens = torch.cat(samples).tolist()
+            tokens = torch.cat(samples).tolist() if samples else []
+            if return_logits and ready:
+                cpu_logits = logits.detach().cpu()
+                for i, request in enumerate(ready):
+                    recorded_logits[request.request_id].append(cpu_logits[i])
             stamp = time.perf_counter_ns()
-            for request, end, token in zip(
-                prepared.requests, prepared.end_positions, tokens, strict=True
-            ):
+            for request, end in zip(prepared.requests, prepared.end_positions, strict=True):
                 request.computed_tokens = end
+            for request, token in zip(ready, tokens, strict=True):
                 request.output_ids.append(token)
                 request.token_steps.append(step)
                 token_times[request.request_id].append(stamp)
@@ -393,6 +473,7 @@ class LLMEngine:
                     request.finish_reason or "length",
                     ttft,
                     gaps,
+                    request.token_steps.copy(),
                 )
             )
             latencies.append(sum(gaps))
@@ -432,13 +513,26 @@ class LLMEngine:
             len(scheduler.waiting),
             e2e,
             self.pool_free_vram_mb,
+            {
+                request_id: torch.stack(rows)
+                if rows
+                else torch.empty((0, self.model_config.vocab_size))
+                for request_id, rows in recorded_logits.items()
+            }
+            if return_logits
+            else {},
+            [gpu_ms[index] for index in decode_steps],
+            [gpu_ms[index] for index in prefill_steps],
         )
 
     def max_concurrent_requests(self, prompt_len: int, gen_len: int) -> int:
-        """Return the configured capacity for sequences of the specified lengths."""
+        """Return physical cache capacity for sequences of the specified lengths."""
         if prompt_len < 1 or gen_len < 0 or prompt_len + gen_len > self.config.max_seq_len:
             raise ValueError("requested sequence length is outside max_seq_len")
+        if isinstance(self.cache, StaticKVCache):
+            return self.cache.max_batch_size
         if self.blocks is None:
-            return 1 if self.config.scheduler == "single" else self.config.max_batch_size
+            return 1
         blocks_per_request = math.ceil((prompt_len + gen_len) / self.config.block_size)
-        return min(self.config.max_batch_size, self.blocks.num_free_blocks // blocks_per_request)
+        assert isinstance(self.cache, PagedKVCache)
+        return self.cache.num_blocks // blocks_per_request

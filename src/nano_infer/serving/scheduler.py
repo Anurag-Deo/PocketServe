@@ -81,6 +81,8 @@ class Scheduler:
                         if victim is request:
                             break
         limit = 1 if self.config.scheduler == "single" else self.config.max_batch_size
+        if self.config.chunked_prefill:
+            limit = min(limit, self.config.max_num_batched_tokens)
         used_rows = {r.cache_row for r in self.running}
         while self.waiting and len(self.running) < limit:
             request = self.waiting[0]

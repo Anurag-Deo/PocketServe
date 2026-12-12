@@ -24,7 +24,13 @@ class PagedKVCache:
         block_size: int = 16,
     ) -> None:
         """Allocate the physical block pool for all model layers."""
-        if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        if dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+            torch.float8_e4m3fn,
+            torch.int8,
+        ):
             raise ValueError(f"unsupported paged KV dtype: {dtype}")
         if num_blocks < 1 or block_size < 1:
             raise ValueError("num_blocks and block_size must be positive")
@@ -33,6 +39,15 @@ class PagedKVCache:
             (config.num_layers, 2, num_blocks, block_size, config.num_kv_heads, config.head_dim),
             device=device,
             dtype=dtype,
+        )
+        self.scales: Tensor | None = (
+            torch.zeros(
+                (config.num_layers, 2, num_blocks, block_size, config.num_kv_heads),
+                device=device,
+                dtype=torch.float16,
+            )
+            if dtype == torch.int8
+            else None
         )
 
     @property
@@ -43,12 +58,14 @@ class PagedKVCache:
     def reset(self) -> None:
         """Clear the cached keys and values."""
         self.pool.zero_()
+        if self.scales is not None:
+            self.scales.zero_()
 
     def store(self, layer: int, k: Tensor, v: Tensor, plan: AttentionPlan) -> None:
         """Write this pass's keys and values to its assigned slots."""
         if plan.slot_mapping is None:
             raise ValueError("paged attention requires slot_mapping")
-        store_paged(self.pool, layer, k, v, plan.slot_mapping)
+        store_paged(self.pool, layer, k, v, plan.slot_mapping, self.scales)
 
     def attention(
         self, q: Tensor, k: Tensor, v: Tensor, layer: int, plan: AttentionPlan, backend: AttnBackend
@@ -59,6 +76,8 @@ class PagedKVCache:
         if plan.block_tables is None:
             raise ValueError("paged attention requires block_tables")
         key_cache, value_cache = self.pool[layer, 0], self.pool[layer, 1]
+        key_scales = self.scales[layer, 0] if self.scales is not None else None
+        value_scales = self.scales[layer, 1] if self.scales is not None else None
         is_decode = plan.is_decode
         if is_decode is None:
             key = id(plan)
@@ -73,8 +92,21 @@ class PagedKVCache:
                 is_decode = cached[1]
         if is_decode:
             return paged_decode_attention(
-                q, key_cache, value_cache, plan.block_tables, plan.past_lens + plan.tok_lens
+                q,
+                key_cache,
+                value_cache,
+                plan.block_tables,
+                plan.past_lens + plan.tok_lens,
+                key_scales,
+                value_scales,
             )
         return paged_prefill_attention(
-            q, key_cache, value_cache, plan.block_tables, plan.past_lens, plan.cu_seqlens
+            q,
+            key_cache,
+            value_cache,
+            plan.block_tables,
+            plan.past_lens,
+            plan.cu_seqlens,
+            key_scales,
+            value_scales,
         )

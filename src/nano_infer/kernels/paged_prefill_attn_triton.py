@@ -17,6 +17,9 @@ def _prefill_kernel(
     past_lens,
     cu_seqlens,
     output,
+    key_scales,
+    value_scales,
+    SCALED: tl.constexpr,
     QH: tl.constexpr,
     KH: tl.constexpr,
     D: tl.constexpr,
@@ -56,8 +59,12 @@ def _prefill_kernel(
         valid = pos < limit
         block = tl.load(tables + seq * TABLE_STRIDE_0 + (pos // BS) * TABLE_STRIDE_1, valid, 0)
         offsets = ((block * BS + pos % BS) * KH + kv_head)[:, None] * D + dim[None, :]
-        key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
-        value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
+        key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0.0).to(tl.float32)
+        value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0.0).to(tl.float32)
+        if SCALED:
+            scale_offsets = (block * BS + pos % BS) * KH + kv_head
+            key *= tl.load(key_scales + scale_offsets, valid, 0)[:, None].to(tl.float32)
+            value *= tl.load(value_scales + scale_offsets, valid, 0)[:, None].to(tl.float32)
         score = tl.sum(key * query[None, :], axis=1) * (1.0 / tl.sqrt(float(D)))
         score = tl.where(valid, score, float("-inf"))
         new_max = tl.maximum(maximum, tl.max(score, axis=0))
@@ -96,10 +103,14 @@ def paged_prefill_attention(
     block_tables: Tensor,
     past_lens: Tensor,
     cu_seqlens: Tensor,
+    key_scales: Tensor | None = None,
+    value_scales: Tensor | None = None,
 ) -> Tensor:
     """Attend each packed query to the past and its causal prefix in this chunk."""
     tokens, q_heads, dim = q.shape
     _, block_size, kv_heads, _ = k_cache.shape
+    if k_cache.dtype == torch.int8 and (key_scales is None or value_scales is None):
+        raise ValueError("INT8 paged KV requires key and value scales")
     if q_heads % kv_heads:
         raise ValueError("query heads must be divisible by KV heads")
     output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
@@ -112,6 +123,9 @@ def paged_prefill_attention(
             past_lens,
             cu_seqlens,
             output,
+            key_scales,
+            value_scales,
+            key_scales is not None,
             q_heads,
             kv_heads,
             dim,

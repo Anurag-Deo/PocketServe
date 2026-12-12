@@ -17,6 +17,9 @@ def _decode_partials(
     lengths,
     partial,
     stats,
+    key_scales,
+    value_scales,
+    SCALED: tl.constexpr,
     QH: tl.constexpr,
     KH: tl.constexpr,
     D: tl.constexpr,
@@ -43,8 +46,12 @@ def _decode_partials(
     kv_head = head // (QH // KH)
     offsets = ((block * BS + pos % BS) * KH + kv_head)[:, None] * D + dim[None, :]
     query = tl.load(q + seq * QS0 + head * QS1 + dim * QS2, dim < D, 0).to(tl.float32)
-    key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
-    value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
+    key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0.0).to(tl.float32)
+    value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0.0).to(tl.float32)
+    if SCALED:
+        scale_offsets = (block * BS + pos % BS) * KH + kv_head
+        key *= tl.load(key_scales + scale_offsets, valid, 0)[:, None].to(tl.float32)
+        value *= tl.load(value_scales + scale_offsets, valid, 0)[:, None].to(tl.float32)
     score = tl.sum(key * query[None, :], axis=1) * (1.0 / tl.sqrt(float(D)))
     score = tl.where(valid, score, float("-inf"))
     maximum = tl.max(score, axis=0)
@@ -118,11 +125,19 @@ def paged_decode_attention_reference(
 
 
 def paged_decode_attention(
-    q: Tensor, k_cache: Tensor, v_cache: Tensor, block_tables: Tensor, seq_lens: Tensor
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_tables: Tensor,
+    seq_lens: Tensor,
+    key_scales: Tensor | None = None,
+    value_scales: Tensor | None = None,
 ) -> Tensor:
     """Attend each query to its sequence's paged KV history, including empty rows."""
     batch, q_heads, dim = q.shape
     _, block_size, kv_heads, _ = k_cache.shape
+    if k_cache.dtype == torch.int8 and (key_scales is None or value_scales is None):
+        raise ValueError("INT8 paged KV requires key and value scales")
     if q_heads % kv_heads:
         raise ValueError("query heads must be divisible by KV heads")
     output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
@@ -140,6 +155,9 @@ def paged_decode_attention(
         seq_lens,
         partial,
         stats,
+        key_scales,
+        value_scales,
+        key_scales is not None,
         q_heads,
         kv_heads,
         dim,
