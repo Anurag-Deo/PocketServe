@@ -565,71 +565,107 @@ def figure_prefix(rows: list[Row], gpu: str) -> Figure | None:
 
 
 def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
-    """Plot comparable speculative speedups separately by configuration."""
-    groups: dict[tuple[str, str, str, bool, str, str, str], dict[float, list[float]]] = defaultdict(
+    """Show comparable speculative speedups by domain and measured lookahead."""
+    import math
+
+    import numpy as np
+    from matplotlib.colors import TwoSlopeNorm
+
+    domains = ("code", "qa", "creative")
+    groups: dict[tuple[str, str, str, str], dict[tuple[str, int], list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
     for row in _matching_rows(rows, "A12", "decode_tok_s"):
         variant = _workload_variant(row)
         config = row.get("config_flags") or {}
         k = variant.get("spec_k", config.get("spec_k"))
-        domain = variant.get("domain")
-        base = _baseline(row, rows, "A6p")
-        if not (
-            isinstance(k, (int, float))
-            and isinstance(domain, str)
-            and base
-            and base["decode_tok_s"] > 0
+        domain = variant.get("domain", row.get("domain"))
+        if (
+            domain not in domains
+            or isinstance(k, bool)
+            or not isinstance(k, (int, float))
+            or not math.isfinite(k)
+            or int(k) != k
         ):
             continue
         config_key = json.dumps(
             {key: value for key, value in config.items() if key != "spec_k"}, sort_keys=True
         )
         variant_key = json.dumps(
-            {key: value for key, value in variant.items() if key != "spec_k"}, sort_keys=True
+            {key: value for key, value in variant.items() if key not in {"domain", "spec_k"}},
+            sort_keys=True,
         )
         workload_key = json.dumps(
-            [
-                row.get(key)
-                for key in ("gpu_name", "prompt_len", "gen_len", "batch_size", "num_requests")
-            ]
+            {
+                key: row.get(key)
+                for key in (
+                    "gpu_name",
+                    "track",
+                    "prompt_len",
+                    "gen_len",
+                    "batch_size",
+                    "num_requests",
+                    "workload",
+                    "workload_kind",
+                    "temperature",
+                )
+            },
+            sort_keys=True,
         )
-        key = (
-            domain,
-            str(config.get("quant", "unknown")),
-            str(variant.get("temperature", row.get("temperature", "unknown"))),
-            row.get("cumulative") is True,
-            config_key,
-            variant_key,
-            workload_key,
-        )
-        groups[key][float(k)].append(float(row["decode_tok_s"]) / float(base["decode_tok_s"]))
-    if not groups:
+        key = (config_key, variant_key, json.dumps(row.get("cumulative")), workload_key)
+        cell = groups[key][(domain, int(k))]
+        base = _baseline(row, rows, "A6p")
+        if base and base["decode_tok_s"] > 0:
+            cell.append(float(row["decode_tok_s"]) / float(base["decode_tok_s"]))
+    values = [
+        statistics.median(cell) for group in groups.values() for cell in group.values() if cell
+    ]
+    if not values:
         return None
-    fig, ax = plt.subplots(figsize=(9, 5))
-    for (
-        domain,
-        quant,
-        temperature,
-        cumulative,
-        config,
-        variant,
-        workload,
-    ), group in groups.items():
-        points = sorted((k, statistics.median(values)) for k, values in group.items())
-        config_key = _config_key(json.loads(config))
-        workload_key = _config_key([variant, workload])
-        label = (
-            f"{domain} · {quant} · temperature {temperature}"
-            f" · {'cumulative' if cumulative else 'isolated'}"
-            f" · config {config_key} · workload {workload_key}"
+
+    distance = max(max(abs(value - 1.0) for value in values), 0.01)
+    norm = TwoSlopeNorm(vmin=1.0 - distance, vcenter=1.0, vmax=1.0 + distance)
+    cmap = plt.get_cmap("RdYlGn").with_extremes(bad="#e5e7eb")
+    fig = plt.figure(figsize=(9, 3.8 * len(groups)))
+    grid = fig.add_gridspec(len(groups), 2, width_ratios=(30, 1))
+    axes = [fig.add_subplot(grid[i, 0]) for i in range(len(groups))]
+    images = []
+    for ax, ((config, variant, cumulative, workload), group) in zip(
+        axes, sorted(groups.items()), strict=True
+    ):
+        lookaheads = sorted({k for _, k in group})
+        matrix = np.full((len(domains), len(lookaheads)), np.nan)
+        for y, domain in enumerate(domains):
+            for x, k in enumerate(lookaheads):
+                cell = group.get((domain, k), [])
+                if cell:
+                    matrix[y, x] = statistics.median(cell)
+                ax.text(
+                    x, y, f"{matrix[y, x]:.2f}\u00d7" if cell else "—", ha="center", va="center"
+                )
+        image = ax.imshow(np.ma.masked_invalid(matrix), cmap=cmap, norm=norm, aspect="auto")
+        images.append(image)
+        ax.set_xticks(range(len(lookaheads)), [str(k) for k in lookaheads])
+        ax.set_yticks(range(len(domains)), domains)
+        ax.set_xlabel("Draft lookahead K")
+        ax.set_ylabel("Domain")
+        config_data = json.loads(config)
+        variant_data = json.loads(variant)
+        workload_data = json.loads(workload)
+        temperature = variant_data.get("temperature", workload_data.get("temperature"))
+        kind = {"true": "cumulative", "false": "isolated"}.get(cumulative, "not recorded")
+        workload_label = _config_key([variant_data, workload_data])
+        ax.set_title(
+            f"{config_data.get('quant', 'unknown')} · temperature {temperature} · {kind}\n"
+            f"config {_config_key(config_data)} · workload {workload_label}",
+            loc="left",
         )
-        ax.plot([p[0] for p in points], [p[1] for p in points], marker="o", label=label)
-    ax.axhline(1, color=PALETTE[-1], linestyle="--", linewidth=1)
-    ax.set_xlabel("Draft lookahead K")
-    ax.set_ylabel("Speedup over comparable A6p")
-    ax.legend(frameon=False)
-    _title(ax, "Speculative decoding by configuration", gpu)
+    fig.suptitle(
+        f"Speculative decoding speedup over comparable A6p\n{gpu}\n"
+        "— Not measured or no comparable A6p",
+        fontweight="bold",
+    )
+    fig.colorbar(images[0], cax=fig.add_subplot(grid[:, 1]), label="Speedup over A6p (\u00d7)")
     return fig
 
 

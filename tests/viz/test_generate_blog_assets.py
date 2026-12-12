@@ -248,7 +248,9 @@ def test_outcome_metadata_does_not_break_baseline_or_repeat_matching() -> None:
     assert _baseline(row, [baseline], "A6p") is not None
     fig = figure_speculation([baseline, row, repeat], "GPU")
     assert fig is not None
-    assert np.asarray(fig.axes[0].lines[0].get_ydata()).tolist() == [3.0]
+    matrix = fig.axes[0].images[0].get_array()
+    assert matrix is not None
+    assert matrix[0, 0] == 3.0
     plt.close(fig)
 
 
@@ -439,7 +441,71 @@ def test_quality_and_prefix_require_matching_workload_scope() -> None:
     plt.close(fig)
 
 
-def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
+def test_speculation_heatmap_shows_measured_domain_lookahead_cells() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_speculation
+
+    rows = []
+    for domain, k, speeds in (("code", 2, (10.0, 30.0)), ("qa", 4, (5.0,))):
+        variant = {"domain": domain, "temperature": 0.0}
+        rows.append(
+            {
+                "stage_id": "A6p",
+                "cumulative": True,
+                "config_flags": {"quant": "bf16", "spec_decode": False},
+                "variant": variant,
+                "decode_tok_s": 10.0,
+            }
+        )
+        for speed in speeds:
+            rows.append(
+                {
+                    "stage_id": "A12",
+                    "cumulative": True,
+                    "config_flags": {"quant": "bf16", "spec_decode": True, "spec_k": k},
+                    "variant": {**variant, "spec_k": k},
+                    "decode_tok_s": speed,
+                }
+            )
+    rows.append(
+        {
+            "stage_id": "A12",
+            "cumulative": True,
+            "config_flags": {"quant": "bf16", "spec_decode": True, "spec_k": 8},
+            "variant": {"domain": "creative", "temperature": 0.0, "spec_k": 8},
+            "decode_tok_s": 90.0,
+        }
+    )
+    for invalid_k in (True, 2.5):
+        rows.append(
+            {
+                **rows[-1],
+                "config_flags": {"quant": "bf16", "spec_decode": True, "spec_k": invalid_k},
+                "variant": {"domain": "creative", "temperature": 0.0, "spec_k": invalid_k},
+            }
+        )
+    fig = figure_speculation(rows, "GPU")
+    assert fig is not None
+    ax = fig.axes[0]
+    assert [tick.get_text() for tick in ax.get_yticklabels()] == ["code", "qa", "creative"]
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == ["2", "4", "8"]
+    matrix = ax.images[0].get_array()
+    assert matrix is not None
+    assert matrix[0, 0] == 2.0
+    assert matrix[1, 1] == 0.5
+    assert np.ma.is_masked(matrix[0, 1])
+    assert np.ma.is_masked(matrix[1, 0])
+    assert np.ma.is_masked(matrix[2, 0])
+    assert np.ma.is_masked(matrix[2, 1])
+    assert np.ma.is_masked(matrix[2, 2])
+    annotations = {text.get_text() for text in ax.texts}
+    assert {"2.00\u00d7", "0.50\u00d7", "—"} <= annotations
+    assert np.asarray(ax.images[0].norm(np.array([1.0])))[0] == 0.5
+    plt.close(fig)
+
+
+def test_speculation_keeps_distinct_facets_and_aggregates_repeats() -> None:
     import matplotlib.pyplot as plt
 
     from viz.generate_blog_assets import figure_speculation
@@ -458,7 +524,7 @@ def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
             }
         )
         for k in (2, 4):
-            for speed in (20.0, 40.0):
+            for speed in (20.0, 40.0) if cumulative else (40.0, 60.0):
                 rows.append(
                     {
                         "stage_id": "A12",
@@ -470,18 +536,64 @@ def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
                 )
     fig = figure_speculation(rows, "GPU")
     assert fig is not None
-    lines = fig.axes[0].lines[:2]
-    assert len(lines) == 2
-    assert all(
-        np.asarray(line.get_xdata()).tolist() == [2.0, 4.0]
-        and np.asarray(line.get_ydata()).tolist() == [3.0, 3.0]
-        for line in lines
+    axes = [ax for ax in fig.axes if ax.images]
+    assert len(axes) == 2
+    bf16 = next(ax for ax in axes if "bf16" in ax.get_title(loc="left"))
+    int4 = next(ax for ax in axes if "int4_triton" in ax.get_title(loc="left"))
+    assert "0.0" in bf16.get_title(loc="left")
+    assert "isolated" in int4.get_title(loc="left")
+    bf16_matrix = bf16.images[0].get_array()
+    int4_matrix = int4.images[0].get_array()
+    assert bf16_matrix is not None and int4_matrix is not None
+    assert bf16_matrix[0].tolist() == [3.0, 3.0]
+    assert int4_matrix[0].tolist() == [5.0, 5.0]
+    assert bf16.images[0].norm is int4.images[0].norm
+    plt.close(fig)
+
+
+def test_speculation_separates_each_workload_and_configuration_dimension() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_speculation
+
+    cases = (
+        ({}, {}, {}, True),
+        ({"compile": "inductor"}, {}, {}, True),
+        ({}, {"temperature": 1.0}, {}, True),
+        ({}, {}, {}, False),
+        ({}, {}, {"prompt_len": 256}, True),
+        ({}, {"seed": 12}, {}, True),
+        ({}, {}, {"workload_kind": "other"}, True),
     )
-    assert any("bf16" in str(line.get_label()) and "0.0" in str(line.get_label()) for line in lines)
-    assert any(
-        "int4_triton" in str(line.get_label()) and "isolated" in str(line.get_label())
-        for line in lines
-    )
+    rows = []
+    for i, (config_extra, variant_extra, workload_extra, cumulative) in enumerate(cases):
+        config = {"quant": "bf16", "spec_decode": False, **config_extra}
+        variant = {"domain": "code", "temperature": 0.0, **variant_extra}
+        common = {"cumulative": cumulative, "variant": variant, **workload_extra}
+        rows.append({**common, "stage_id": "A6p", "config_flags": config, "decode_tok_s": 10.0})
+        rows.append(
+            {
+                **common,
+                "stage_id": "A12",
+                "config_flags": {**config, "spec_decode": True, "spec_k": 4},
+                "variant": {**variant, "spec_k": 4},
+                "decode_tok_s": float((i + 1) * 10),
+            }
+        )
+    fig = figure_speculation(rows, "GPU")
+    assert fig is not None
+    matrices = [ax.images[0].get_array() for ax in fig.axes if ax.images]
+    assert len(matrices) == len(cases)
+    assert all(matrix is not None for matrix in matrices)
+    assert sorted(float(matrix[0, 0]) for matrix in matrices if matrix is not None) == [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+        7.0,
+    ]
     plt.close(fig)
 
 
