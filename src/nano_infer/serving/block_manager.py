@@ -27,6 +27,7 @@ class _Sequence:
     computed: int = 0
     published: int = 0
     reused_prefix: int = 0
+    reused_blocks: set[int] = field(default_factory=set)
 
 
 def _hash_block(parent: bytes, tokens: Sequence[int]) -> bytes:
@@ -164,6 +165,8 @@ class BlockManager:
         for _, _, cached in new_blocks:
             block = cached if cached is not None else self._take()
             self._refs[block] += 1
+            if cached is not None:
+                sequence.reused_blocks.add(len(sequence.blocks))
             sequence.blocks.append(block)
         sequence.tokens.extend(tokens)
         sequence.hashes.extend(hashes)
@@ -224,6 +227,8 @@ class BlockManager:
             if self._refs[block] > 1:
                 raise ValueError("cannot roll back into a block shared with another sequence")
             self._forget(block)
+            sequence.reused_blocks.discard(keep - 1)
+        sequence.reused_blocks = {index for index in sequence.reused_blocks if index < keep}
         for block in sequence.blocks[keep:]:
             self._release(block)
         del sequence.blocks[keep:]
@@ -256,6 +261,19 @@ class BlockManager:
         size = self._block_size
         return [
             sequence.blocks[pos // size] * size + pos % size
+            for pos in range(start, start + num_tokens)
+        ]
+
+    def writable_slot_mapping(self, seq_id: int, start: int, num_tokens: int) -> list[int]:
+        """Map writable tokens to slots, masking every reused block as read-only."""
+        sequence = self._sequences[seq_id]
+        if start < 0 or num_tokens < 0 or start + num_tokens > len(sequence.tokens):
+            raise ValueError("slot range must be within the current sequence")
+        size = self._block_size
+        return [
+            -1
+            if pos // size in sequence.reused_blocks
+            else sequence.blocks[pos // size] * size + pos % size
             for pos in range(start, start + num_tokens)
         ]
 

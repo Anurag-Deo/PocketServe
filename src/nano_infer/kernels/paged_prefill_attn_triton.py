@@ -109,8 +109,10 @@ def paged_prefill_attention(
     """Attend each packed query to the past and its causal prefix in this chunk."""
     tokens, q_heads, dim = q.shape
     _, block_size, kv_heads, _ = k_cache.shape
-    if k_cache.dtype == torch.int8 and (key_scales is None or value_scales is None):
-        raise ValueError("INT8 paged KV requires key and value scales")
+    if k_cache.dtype in (torch.int8, torch.float8_e4m3fn) and (
+        key_scales is None or value_scales is None
+    ):
+        raise ValueError("eight-bit paged KV requires key and value scales")
     if q_heads % kv_heads:
         raise ValueError("query heads must be divisible by KV heads")
     output = torch.empty(q.shape, dtype=q.dtype, device=q.device)

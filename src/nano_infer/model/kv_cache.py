@@ -14,6 +14,11 @@ from nano_infer.model.attention import AttentionPlan, causal_attention
 class KVCache(Protocol):
     """Interface shared by uncached, static and paged attention."""
 
+    @property
+    def allocated_kv_bytes(self) -> int:
+        """Return bytes in allocated KV storage, including quantization scales."""
+        ...
+
     def reset(self) -> None:
         """Clear cache state."""
         ...
@@ -34,6 +39,11 @@ class NoKVCache:
 
     def __init__(self) -> None:
         """Create a stateless cache."""
+
+    @property
+    def allocated_kv_bytes(self) -> int:
+        """Return zero because no KV tensors are retained."""
+        return 0
 
     def reset(self) -> None:
         """Reset the stateless cache."""
@@ -91,6 +101,18 @@ class StaticKVCache:
                 device=device,
             )
         )
+
+    @property
+    def has_live_entries(self) -> bool:
+        """Report whether a row has been populated since the last reset."""
+        return bool(self._dynamic) if self.concat else bool(self._initialized.any().item())
+
+    @property
+    def allocated_kv_bytes(self) -> int:
+        """Return bytes in the preallocated buffer or currently retained dynamic KV tensors."""
+        if self._storage is not None:
+            return self._storage.numel() * self._storage.element_size()
+        return sum(t.numel() * t.element_size() for pair in self._dynamic.values() for t in pair)
 
     def reset(self) -> None:
         """Discard all row contexts without clearing the static data buffer."""

@@ -42,7 +42,7 @@ def _store_kernel(
 
 
 @triton.jit
-def _store_int8_kernel(
+def _store_quantized_kernel(
     pool,
     scales,
     keys,
@@ -61,6 +61,7 @@ def _store_int8_kernel(
     PLANE_SIZE: tl.constexpr,
     SCALE_LAYER_SIZE: tl.constexpr,
     SCALE_PLANE_SIZE: tl.constexpr,
+    FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0)
@@ -70,10 +71,16 @@ def _store_int8_kernel(
     key = tl.load(keys + token * KS0 + head * KS1 + dim * KS2, dim < D, 0).to(tl.float32)
     value = tl.load(values + token * VS0 + head * VS1 + dim * VS2, dim < D, 0).to(tl.float32)
     # Use the stored FP16 scale for quantisation as well as reconstruction.
-    ks = tl.maximum(tl.max(tl.abs(key), 0) / 127.0, 2.0**-24).to(tl.float16).to(tl.float32)  # type: ignore[reportOperatorIssue]
-    vs = tl.maximum(tl.max(tl.abs(value), 0) / 127.0, 2.0**-24).to(tl.float16).to(tl.float32)  # type: ignore[reportOperatorIssue]
-    kq = tl.minimum(tl.floor(tl.abs(key / ks) + 0.5), 127.0) * tl.where(key < 0, -1.0, 1.0)
-    vq = tl.minimum(tl.floor(tl.abs(value / vs) + 0.5), 127.0) * tl.where(value < 0, -1.0, 1.0)
+    limit = 448.0 if FP8 else 127.0
+    ks = tl.maximum(tl.max(tl.abs(key), 0) / limit, 2.0**-24).to(tl.float16).to(tl.float32)  # type: ignore[reportOperatorIssue]
+    vs = tl.maximum(tl.max(tl.abs(value), 0) / limit, 2.0**-24).to(tl.float16).to(tl.float32)  # type: ignore[reportOperatorIssue]
+    if FP8:
+        # Rounding the FP16 scale down must not convert an endpoint to FP8 NaN.
+        kq = tl.minimum(tl.maximum(key / ks, -limit), limit)
+        vq = tl.minimum(tl.maximum(value / vs, -limit), limit)
+    else:
+        kq = tl.minimum(tl.floor(tl.abs(key / ks) + 0.5), limit) * tl.where(key < 0, -1.0, 1.0)
+        vq = tl.minimum(tl.floor(tl.abs(value / vs) + 0.5), limit) * tl.where(value < 0, -1.0, 1.0)
     base = pool + LAYER_SIZE + (slot * HEADS + head) * D + dim
     scale = scales + SCALE_LAYER_SIZE + slot * HEADS + head
     tl.store(base, kq, (slot >= 0) & (dim < D))
@@ -100,7 +107,7 @@ def store_paged(
     slot_mapping: Tensor,
     scales: Tensor | None = None,
 ) -> None:
-    """Store packed K and V, with a per-token-head scale for INT8."""
+    """Store packed K and V, with per-token-head scales for eight-bit storage."""
     if kv_pool.dtype not in (
         torch.bfloat16,
         torch.float16,
@@ -109,15 +116,15 @@ def store_paged(
         torch.int8,
     ):
         raise ValueError(f"unsupported paged KV dtype: {kv_pool.dtype}")
-    if kv_pool.dtype == torch.int8 and scales is None:
-        raise ValueError("INT8 paged KV requires per-token-head scales")
+    if kv_pool.dtype in (torch.int8, torch.float8_e4m3fn) and scales is None:
+        raise ValueError("eight-bit paged KV requires per-token-head scales")
     if k.shape[0] == 0:
         return
     width = k.shape[1] * k.shape[2]
     plane_size = kv_pool.shape[2] * kv_pool.shape[3] * width
-    if kv_pool.dtype == torch.int8:
+    if kv_pool.dtype in (torch.int8, torch.float8_e4m3fn):
         scale_plane = kv_pool.shape[2] * kv_pool.shape[3] * k.shape[1]
-        cast(Any, _store_int8_kernel)[(k.shape[0], k.shape[1])](
+        cast(Any, _store_quantized_kernel)[(k.shape[0], k.shape[1])](
             kv_pool,
             scales,
             k,
@@ -136,6 +143,7 @@ def store_paged(
             plane_size,
             layer * 2 * scale_plane,
             scale_plane,
+            kv_pool.dtype == torch.float8_e4m3fn,
             triton.next_power_of_2(k.shape[2]),
         )
         return

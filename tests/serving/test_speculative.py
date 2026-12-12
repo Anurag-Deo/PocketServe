@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ from torch import Tensor
 
 from nano_infer.config import EngineConfig, ModelConfig
 from nano_infer.model.attention import AttentionPlan
+from nano_infer.runtime import StepTimer
 from nano_infer.serving.block_manager import BlockManager
 from nano_infer.serving.engine import LLMEngine
 from nano_infer.serving.sampling import SamplingParams
@@ -185,13 +187,237 @@ def test_rejected_tokens_release_blocks(
 
 def test_acceptance_rate_is_reported(
     make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Count proposed tokens, including those after rejection, but not bonuses."""
     decoder, _ = make_decoders()
-    result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=8))
-    assert result.num_draft_tokens > 0
-    assert 0 <= result.num_accepted_tokens <= result.num_draft_tokens
-    assert result.accepted_per_step
-    assert all(0 <= value <= 1 for value in result.accepted_per_step)
+    draft_tokens = iter([10, 11, 12, 13, 20, 21, 22, 23, 30])
+    target_round = 0
+
+    def forward(
+        model: object,
+        cache: object,
+        blocks: object,
+        seq_id: int,
+        tokens: list[int],
+        start: int,
+        first_logit: int,
+        timer: object,
+        force_prefill: bool = False,
+    ) -> Tensor:
+        nonlocal target_round
+        rows = len(tokens) - first_logit
+        logits = torch.full((rows, 4000), -100.0, device="cuda")
+        if model is decoder.draft_model:
+            # Draft prompt prefill is not itself a proposal.
+            token = 0 if len(tokens) == 3 else next(draft_tokens)
+            logits[:, token] = 100
+        else:
+            choices = ([5], [10, 99, 0, 0, 0], [20, 21, 22, 23, 77], [88, 0], [0])[target_round]
+            target_round += 1
+            for row, token in enumerate(choices):
+                logits[row, token] = 100
+        return logits
+
+    monkeypatch.setattr(decoder, "_forward", forward)
+    result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=10), record_logits=True)
+    assert result.generations[0].token_ids == [5, 10, 99, 20, 21, 22, 23, 77, 88, 0]
+    assert result.num_draft_tokens == 9
+    assert result.num_accepted_tokens == 5
+    assert result.accepted_per_step == [0.25, 1.0, 0.0]
+    assert sum(result.accepted_per_step[i] * n for i, n in enumerate([4, 4, 1])) / 9 == 5 / 9
+    assert result.verification_emitted_tokens == 9
+    assert result.step_logits[0].shape == (10, 4000)
+    assert result.step_logits[0].argmax(dim=-1).tolist() == result.generations[0].token_ids
+
+
+def test_first_accepted_burst_is_timed(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first verified burst, not just later rounds, contributes to decode throughput."""
+    decoder, _ = make_decoders()
+    clock = 0
+
+    def forward(
+        model: object,
+        cache: object,
+        blocks: object,
+        seq_id: int,
+        tokens: list[int],
+        start: int,
+        first_logit: int,
+        timer: object,
+        force_prefill: bool = False,
+    ) -> Tensor:
+        nonlocal clock
+        # Prompt prefills take 100 seconds each; the verification round takes two.
+        clock += 100_000_000_000 if len(tokens) == 3 else 2_000_000_000
+        logits = torch.zeros((len(tokens) - first_logit, 4000), device="cuda")
+        logits[:, 7] = 1
+        return logits
+
+    monkeypatch.setattr(decoder, "_forward", forward)
+    monkeypatch.setattr("nano_infer.serving.speculative.time.perf_counter_ns", lambda: clock)
+    result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=5))
+    assert result.generations[0].token_ids == [7, 7, 7, 7, 7]
+    assert result.num_draft_tokens == result.num_accepted_tokens == 3
+    assert result.verification_emitted_tokens == 4
+    assert result.verification_elapsed_s == 8.0
+
+
+def test_input_staging_is_not_scheduler_time(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tensor construction never occurs inside a measured host callback."""
+    decoder, _ = make_decoders()
+    in_host = False
+    original_measure = StepTimer.measure
+    original_tensor = torch.tensor
+    original_arange = torch.arange
+
+    def measure(
+        timer: StepTimer,
+        host: Callable[..., Any],
+        gpu: Callable[..., Any],
+        prepare_fn: Callable[[], object] | None = None,
+    ) -> Any:
+        def checked_host() -> Any:
+            nonlocal in_host
+            in_host = True
+            try:
+                return host()
+            finally:
+                in_host = False
+
+        return original_measure(timer, checked_host, gpu, prepare_fn=prepare_fn)
+
+    def tensor(*args: Any, **kwargs: Any) -> Tensor:
+        assert not in_host
+        return original_tensor(*args, **kwargs)
+
+    def arange(*args: Any, **kwargs: Any) -> Tensor:
+        assert not in_host
+        return original_arange(*args, **kwargs)
+
+    monkeypatch.setattr(StepTimer, "measure", measure)
+    monkeypatch.setattr(torch, "tensor", tensor)
+    monkeypatch.setattr(torch, "arange", arange)
+    decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=3))
+
+
+def test_reuses_target_and_respects_explicit_pool_size(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared packed model is not loaded again, and both pools use the requested size."""
+    decoder, target = make_decoders()
+    original_load = __import__(
+        "nano_infer.serving.speculative", fromlist=["load_weights"]
+    ).load_weights
+
+    def load_draft_only(path: Path, device: torch.device) -> dict[str, Tensor]:
+        assert path.name == "draft"
+        return original_load(path, device)
+
+    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", load_draft_only)
+    shared = SpeculativeDecoder(decoder.config, frozenset(), model=target.model, num_blocks=2)
+    assert shared.model is target.model
+    assert shared.target_cache.num_blocks == shared.draft_cache.num_blocks == 2
+    assert (
+        len(shared.generate([[1, 2, 3]], SamplingParams(max_new_tokens=1)).generations[0].token_ids)
+        == 1
+    )
+
+    def no_load(path: Path, device: torch.device) -> dict[str, Tensor]:
+        raise AssertionError("a shared model must not reload weights")
+
+    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", no_load)
+    both = SpeculativeDecoder(
+        decoder.config,
+        frozenset(),
+        model=target.model,
+        draft_model=decoder.draft_model,
+        num_blocks=2,
+    )
+    assert both.model is target.model
+    assert both.draft_model is decoder.draft_model
+
+
+def test_draft_directory_can_be_pinned(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit draft snapshot is used instead of resolving the model ID again."""
+    decoder, target = make_decoders()
+    original_load = __import__(
+        "nano_infer.serving.speculative", fromlist=["load_weights"]
+    ).load_weights
+    snapshot = Path("snapshot/draft")
+    seen: list[Path] = []
+
+    def load(path: Path, device: torch.device) -> dict[str, Tensor]:
+        seen.append(path)
+        return original_load(path, device)
+
+    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", load)
+    shared = SpeculativeDecoder(
+        decoder.config,
+        frozenset(),
+        model=target.model,
+        draft_model_dir=snapshot,
+        num_blocks=2,
+    )
+    assert shared.draft_config.model_id == "draft"
+    assert seen == [snapshot]
+
+
+def test_full_prompt_block_returns_terminal_token(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """A last token needs no KV slot when no subsequent forward will read it."""
+    decoder, _ = make_decoders()
+    decoder.target_blocks = BlockManager(1, decoder.config.block_size)
+    decoder.draft_blocks = BlockManager(1, decoder.config.block_size)
+    result = decoder.generate([[1, 2, 3, 4]], SamplingParams(max_new_tokens=1))
+    assert len(result.generations[0].token_ids) == 1
+    assert decoder.target_blocks.num_free_blocks == decoder.draft_blocks.num_free_blocks == 1
+    assert result.verification_emitted_tokens == 0
+    assert result.verification_elapsed_s == 0
+    assert result.target_forward_count == 1
+    assert result.draft_forward_count == 0
+    assert len(result.step_gpu_ms) == 1
+
+
+def test_terminal_verification_token_needs_no_new_block(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """The final verification bonus is returned without reserving its KV slot."""
+    decoder, _ = make_decoders()
+    decoder.target_blocks = BlockManager(1, decoder.config.block_size)
+    decoder.draft_blocks = BlockManager(1, decoder.config.block_size)
+    result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=2))
+    assert len(result.generations[0].token_ids) == 2
+    assert result.verification_emitted_tokens == 1
+    assert result.target_forward_count + result.draft_forward_count == len(result.step_gpu_ms)
+    assert decoder.target_blocks.num_free_blocks == decoder.draft_blocks.num_free_blocks == 1
+
+
+def test_full_prompt_block_stops_on_eos(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """An EOS token is returned without allocating an unused slot."""
+    decoder, target = make_decoders()
+    prompt = [1, 2, 3, 4]
+    first = target.generate([prompt], SamplingParams(max_new_tokens=1)).generations[0].token_ids[0]
+    decoder.eos_ids = frozenset({first})
+    decoder.target_blocks = BlockManager(1, decoder.config.block_size)
+    decoder.draft_blocks = BlockManager(1, decoder.config.block_size)
+    result = decoder.generate([prompt], SamplingParams(max_new_tokens=20))
+    assert result.generations[0].token_ids == [first]
+    assert result.generations[0].finish_reason == "stop"
+    assert result.verification_emitted_tokens == 0
 
 
 def test_stops_at_end_of_sequence(
@@ -224,9 +450,20 @@ def test_captured_verification_matches_target(
     monkeypatch.setattr(decoder.verification_graph, "run", run)
     prompt = [1, 2, 3]
     params = SamplingParams(max_new_tokens=16)
-    actual = decoder.generate([prompt], params).generations[0].token_ids
-    expected = target.generate([prompt], params).generations[0].token_ids
-    assert actual == expected
+    actual = decoder.generate([prompt], params, record_logits=True)
+    expected = target.generate([prompt], params, return_logits=True)
+    actual_tokens = actual.generations[0].token_ids
+    expected_tokens = expected.generations[0].token_ids
+    actual_logits = actual.step_logits[0]
+    expected_logits = expected.step_logits[0]
+    max_diff = 0.0
+    for index, (token, reference) in enumerate(zip(actual_tokens, expected_tokens, strict=True)):
+        max_diff = max(max_diff, (actual_logits[index] - expected_logits[index]).abs().max().item())
+        assert max_diff < 1.0
+        if token != reference:
+            margin = expected_logits[index].topk(2).values.diff().abs().item()
+            assert margin <= max_diff
+            break
     assert calls > 0
 
 

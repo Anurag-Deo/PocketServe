@@ -53,11 +53,12 @@ def test_store_strided_slot_mapping_ignores_padding() -> None:
     torch.testing.assert_close(pool[0, 1, 0, 2], values[0])
 
 
-def test_int8_store_graph_capture_and_padding() -> None:
-    """INT8 stores remain graph-capturable and ignore padded slot scales."""
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_eight_bit_store_graph_capture_and_padding(dtype: torch.dtype) -> None:
+    """Scaled stores remain graph-capturable and ignore padded slot scales."""
     from nano_infer.kernels.kv_cache_triton import store_paged
 
-    pool = torch.zeros((1, 2, 1, 16, 2, 8), device="cuda", dtype=torch.int8)
+    pool = torch.zeros((1, 2, 1, 16, 2, 8), device="cuda", dtype=dtype)
     scales = torch.zeros((1, 2, 1, 16, 2), device="cuda", dtype=torch.float16)
     keys = torch.tensor([[[1.0] * 8, [2.0] * 8], [[100.0] * 8, [200.0] * 8]], device="cuda")
     values = -keys * 2

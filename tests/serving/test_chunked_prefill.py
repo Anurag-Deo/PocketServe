@@ -1,5 +1,6 @@
 """Chunked prefill preserves decoding and the shared token budget."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Literal
 
@@ -109,6 +110,33 @@ def test_static_capacity_reflects_cache_rows() -> None:
     assert engine.max_concurrent_requests(16, 16) == 3
 
 
+def test_orphaned_cached_child_is_never_a_writable_slot() -> None:
+    engine, _ = _setup()
+    engine.blocks = BlockManager(5, 2, prefix_cache=True)
+    engine.config = replace(engine.config, block_size=2, prefix_cache=True)
+    blocks = engine.blocks
+    original = blocks.allocate(9, [1, 2, 3, 4])
+    blocks.mark_computed(9, 4)
+    blocks.free(9)
+    blocks.allocate(10, [7, 8, 9, 10, 11, 12, 13, 14])
+    blocks.free(10)
+    first, second = (
+        Request(0, [1, 2, 3, 4, 5], SamplingParams()),
+        Request(1, [1, 2, 3, 4, 6], SamplingParams()),
+    )
+    scheduler = Scheduler(blocks, engine.config)
+    scheduler.add(first)
+    scheduler.add(second)
+    prepared = engine._prepare(scheduler.schedule(0))
+    assert blocks.computed_prefix(0) == 0
+    assert blocks.block_table(0)[1] == blocks.block_table(1)[1] == original[1]
+    assert prepared.plan.slot_mapping is not None
+    slots = prepared.plan.slot_mapping.tolist()
+    assert slots[2:4] == slots[7:9] == [-1, -1]
+    writes = [slot for slot in slots if slot >= 0]
+    assert len(writes) == len(set(writes))
+
+
 def test_only_computed_chunks_are_reused_by_later_requests() -> None:
     engine, _ = _setup()
     engine.blocks = BlockManager(512, 16, prefix_cache=True)
@@ -177,6 +205,54 @@ def small_engine(monkeypatch: pytest.MonkeyPatch) -> LLMEngine:
         kv_pool_fraction=0.002,
     )
     return LLMEngine(flags, frozenset(), device)
+
+
+@pytest.mark.gpu
+def test_chunk_buffers_are_prepared_after_host_timing(
+    small_engine: LLMEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nano_infer.runtime import StepTimer
+    from nano_infer.serving.engine import _Step
+
+    engine = small_engine
+    engine.config = replace(engine.config, chunked_prefill=True, max_num_batched_tokens=128)
+    inside_host = False
+    inside_forward = False
+    original_measure = StepTimer.measure
+    original_prepare = engine._prepare
+
+    def measure(
+        timer: StepTimer,
+        host_fn: Callable[[], object],
+        gpu_fn: Callable[[], Tensor | None],
+        prepare_fn: Callable[[], None] | None = None,
+    ) -> tuple[object, Tensor | None]:
+        def host() -> object:
+            nonlocal inside_host
+            inside_host = True
+            try:
+                return host_fn()
+            finally:
+                inside_host = False
+
+        def forward() -> Tensor | None:
+            nonlocal inside_forward
+            inside_forward = True
+            try:
+                return gpu_fn()
+            finally:
+                inside_forward = False
+
+        return original_measure(timer, host, forward, prepare_fn=prepare_fn)
+
+    def prepare(requests: list[Request]) -> _Step:
+        assert not inside_host and not inside_forward
+        return original_prepare(requests)
+
+    monkeypatch.setattr(StepTimer, "measure", measure)
+    monkeypatch.setattr(engine, "_prepare", prepare)
+    result = engine.generate([[1] * 300], SamplingParams(max_new_tokens=1))
+    assert result.generations[0].token_steps == [2]
 
 
 @pytest.mark.gpu
@@ -249,7 +325,7 @@ def test_quantized_kv_cache_engine(small_engine: LLMEngine, dtype: Literal["fp8"
         * 2
         * flags.block_size
         * dimensions.num_kv_heads
-        * (dimensions.head_dim + (2 if dtype == "int8" else 0))
+        * (dimensions.head_dim + 2)
     )
     assert engine.pool_free_vram_mb is not None
     assert (

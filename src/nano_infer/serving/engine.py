@@ -1,9 +1,11 @@
 """Inference engine joining request scheduling, KV caches, and model execution."""
 
+import json
 import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from importlib.resources import files
 from itertools import pairwise
 from pathlib import Path
 
@@ -28,11 +30,11 @@ _DEFAULT_SAMPLING = SamplingParams()
 
 
 def default_calibration_prompts() -> tuple[Sequence[int], ...]:
-    """Calibrate AWQ weights on the first two oracle prompts and the 1,024-token Track A prompt."""
-    from benchmarks.workloads import track_a_prompt
-    from nano_infer.eval.correctness import load_oracle
-
-    return (*load_oracle(Path("results")).prompts[:2], track_a_prompt(1024))
+    """Load three calibration prompts disjoint from the eight gate prompts."""
+    text = (
+        files("nano_infer.configs").joinpath("calibration_prompts.json").read_text(encoding="utf-8")
+    )
+    return tuple(json.loads(text))
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,7 @@ class KvStats:
     live_tokens: int
     wasted_pct: float
     cache_hit_pct: float | None
+    allocated_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,10 @@ class RunResult:
     step_logits: dict[int, Tensor] = field(default_factory=dict)
     decode_step_gpu_ms: list[float] = field(default_factory=list)
     prefill_step_gpu_ms: list[float] = field(default_factory=list)
+    decode_step_indices: list[int] = field(default_factory=list)
+    peak_concurrent_requests: int = 0
+    decode_elapsed_s: float = 0.0
+    decode_emitted_tokens: int = 0
 
 
 @dataclass
@@ -94,6 +101,10 @@ class LLMEngine:
         eos_ids: frozenset[int],
         device: torch.device | None = None,
         calibration_prompts: Sequence[Sequence[int]] | None = None,
+        *,
+        model: Qwen3Model | None = None,
+        model_dir: Path | None = None,
+        num_blocks: int | None = None,
     ) -> None:
         config.validate()
         if config.spec_decode:
@@ -119,19 +130,23 @@ class LLMEngine:
         self.device = device or torch.device("cuda")
         if self.device.type != "cuda":
             raise ValueError("LLMEngine requires a CUDA device")
-        model_dir = resolve_model_dir(config.model_id)
-        self.model_config = ModelConfig.from_pretrained(model_dir)
-        weights = load_weights(model_dir, self.device)
-        options = ModelOptions.from_engine(config)
-        if config.int4_method == "awq" and config.quant.startswith("int4"):
-            prompts = (
-                default_calibration_prompts()
-                if calibration_prompts is None
-                else calibration_prompts
-            )
-            options = replace(options, calibration_prompts=tuple(prompts))
-        self.model = Qwen3Model(self.model_config, weights, options).eval()
-        del weights
+        if model is None:
+            model_dir = model_dir if model_dir is not None else resolve_model_dir(config.model_id)
+            self.model_config = ModelConfig.from_pretrained(model_dir)
+            weights = load_weights(model_dir, self.device)
+            options = ModelOptions.from_engine(config)
+            if config.int4_method == "awq" and config.quant.startswith("int4"):
+                prompts = (
+                    default_calibration_prompts()
+                    if calibration_prompts is None
+                    else calibration_prompts
+                )
+                options = replace(options, calibration_prompts=tuple(prompts))
+            self.model = Qwen3Model(self.model_config, weights, options).eval()
+            del weights
+        else:
+            self.model_config = model.config
+            self.model = model.eval()
         self.pool_free_vram_mb: float | None = None
         self.blocks: BlockManager | None = None
         if config.kv_cache == "paged":
@@ -141,7 +156,7 @@ class LLMEngine:
             self.pool_free_vram_mb = free / (1024 * 1024)
             bytes_per_head = self.model_config.head_dim * (
                 2 if config.kv_dtype == "bf16" else 1
-            ) + (2 if config.kv_dtype == "int8" else 0)
+            ) + (2 if config.kv_dtype in ("fp8", "int8") else 0)
             per_block = (
                 self.model_config.num_layers
                 * 2
@@ -150,7 +165,7 @@ class LLMEngine:
                 * bytes_per_head
             )
             requested = int(free * config.kv_pool_fraction)
-            num_blocks = requested // per_block
+            num_blocks = requested // per_block if num_blocks is None else num_blocks
             if num_blocks < 1:
                 raise ValueError(
                     f"kv_pool_fraction leaves no room for a KV block: free {free} bytes, "
@@ -194,8 +209,11 @@ class LLMEngine:
             decoders = min(self.config.max_batch_size - 1, self.config.max_num_batched_tokens - 1)
             prefill = min(self.config.max_seq_len, self.config.max_num_batched_tokens - decoders)
             lengths = [prefill, *([1] * decoders)]
+        elif self.config.scheduler == "static":
+            lengths = [self.config.max_seq_len] * self.config.max_batch_size
         else:
-            lengths = [self.config.max_seq_len, *([1] * self.config.max_batch_size)]
+            rows = 1 if self.config.scheduler == "single" else self.config.max_batch_size
+            lengths = [self.config.max_seq_len, *([1] * (rows - 1))]
         size = len(lengths)
         count = sum(lengths)
         blocks_per_row = [math.ceil(length / self.config.block_size) for length in lengths]
@@ -291,9 +309,7 @@ class LLMEngine:
             offsets.append(len(ids))
             end_positions.append(end)
             if self.blocks is not None:
-                mapping = self.blocks.slot_mapping(request.request_id, start, len(new))
-                reusable = self.blocks.computed_prefix(request.request_id)
-                slots.extend(-1 if start + i < reusable else slot for i, slot in enumerate(mapping))
+                slots.extend(self.blocks.writable_slot_mapping(request.request_id, start, len(new)))
                 slots.extend([-1] * padding)
                 table = self.blocks.block_table(request.request_id)
                 tables.append(table + [0] * (table_width - len(table)))
@@ -325,16 +341,20 @@ class LLMEngine:
     ) -> tuple[_Step | None, Tensor | None]:
         prepared: _Step | None = None
 
-        def host() -> _Step | None:
-            nonlocal prepared
+        running: list[Request] = []
+
+        def host() -> None:
+            nonlocal running
             running = scheduler.schedule(step)
             for request in running.copy():
                 if len(request.prompt_ids) + len(request.output_ids) >= self.config.max_seq_len:
                     request.finish_reason = "length"
                     scheduler.finish(request)
                     running.remove(request)
+
+        def stage() -> None:
+            nonlocal prepared
             prepared = self._prepare(running) if running else None
-            return prepared
 
         def forward() -> Tensor | None:
             if prepared is None:
@@ -350,7 +370,8 @@ class LLMEngine:
                 )
             return self.model(prepared.input_ids, prepared.positions, prepared.plan, self.cache)
 
-        return timer.measure(host, forward)
+        _, logits = timer.measure(host, forward, prepare_fn=stage)
+        return prepared, logits
 
     @torch.inference_mode()
     def generate(
@@ -396,7 +417,8 @@ class LLMEngine:
         decode_steps: list[int] = []
         prefill_steps: list[int] = []
         arrival_times: dict[int, int] = {}
-        peak_allocated = peak_live = 0
+        peak_allocated = peak_live = peak_concurrent = 0
+        peak_allocated_bytes = self.cache.allocated_kv_bytes
         torch.cuda.reset_peak_memory_stats(self.device)
         step = 0
         while scheduler.waiting or scheduler.running:
@@ -406,10 +428,13 @@ class LLMEngine:
                     arrival_times[request.request_id] = now
 
             prepared, logits = self._timed_step(scheduler, step, timer)
+            peak_concurrent = max(peak_concurrent, len(scheduler.running))
             if prepared is None or logits is None:
                 step += 1
                 continue
-            if prepared.plan.is_decode:
+            if prepared.plan.is_decode or (
+                self.config.kv_cache == "none" and all(r.output_ids for r in prepared.requests)
+            ):
                 decode_steps.append(step)
             else:
                 prefill_steps.append(step)
@@ -418,13 +443,14 @@ class LLMEngine:
                     self.blocks.mark_computed(request.request_id, end)
                 allocated, live = self.blocks.allocated_slots(), self.blocks.live_tokens()
             elif isinstance(self.cache, StaticKVCache):
-                allocated = self.config.max_batch_size * self.config.max_seq_len
+                allocated = self.cache.allocated_kv_bytes // self.model_config.kv_bytes_per_token
                 live = sum(r.computed_tokens for r in scheduler.reserved_batch) + sum(
                     end - request.computed_tokens
                     for request, end in zip(prepared.requests, prepared.end_positions, strict=True)
                 )
             else:
                 allocated = live = 0
+            peak_allocated_bytes = max(peak_allocated_bytes, self.cache.allocated_kv_bytes)
             if allocated > peak_allocated or (allocated == peak_allocated and live > peak_live):
                 peak_allocated, peak_live = allocated, live
             ready = [
@@ -495,6 +521,7 @@ class LLMEngine:
             peak_live,
             100 * (peak_allocated - peak_live) / peak_allocated if peak_allocated else 0.0,
             hit_pct,
+            peak_allocated_bytes,
         )
         latencies.sort()
         rank = (len(latencies) - 1) * 0.99
@@ -523,6 +550,12 @@ class LLMEngine:
             else {},
             [gpu_ms[index] for index in decode_steps],
             [gpu_ms[index] for index in prefill_steps],
+            decode_steps,
+            peak_concurrent,
+            (token_times[0][-1] - token_times[0][0]) / 1e9
+            if len(requests) == 1 and len(token_times[0]) > 1
+            else 0.0,
+            max(0, len(token_times[0]) - 1) if len(requests) == 1 else 0,
         )
 
     def max_concurrent_requests(self, prompt_len: int, gen_len: int) -> int:

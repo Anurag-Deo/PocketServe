@@ -21,6 +21,19 @@ def test_computed_prefix_only_counts_contiguous_reused_computed_blocks() -> None
     assert manager.computed_prefix(3) == 1488
 
 
+def test_reused_blocks_are_masked_even_after_a_prefix_miss() -> None:
+    manager = BlockManager(4, 2, prefix_cache=True)
+    original = manager.allocate(1, [1, 2, 3, 4])
+    manager.mark_computed(1, 4)
+    manager.free(1)
+    manager.allocate(2, [9, 10, 11, 12, 13, 14])
+    manager.free(2)
+    table = manager.allocate(3, [1, 2, 3, 4])
+    assert table[1] == original[1]
+    assert manager.computed_prefix(3) == 0
+    assert manager.writable_slot_mapping(3, 0, 4) == [table[0] * 2, table[0] * 2 + 1, -1, -1]
+
+
 def test_computed_prefix_is_zero_when_cache_disabled() -> None:
     manager = BlockManager(4, 4)
     manager.allocate(1, [1, 2, 3, 4])

@@ -26,6 +26,8 @@ class Scheduler:
         self.waiting: list[Request] = []
         self.running: list[Request] = []
         self._batch: list[Request] = []
+        self._reserved_blocks = 0
+        self._batch_capacity = 0
 
     def add(self, request: Request) -> None:
         """Enqueue a valid request in arrival order."""
@@ -64,6 +66,9 @@ class Scheduler:
                 if self.blocks is not None:
                     self.blocks.free(r.request_id)
             self._batch.clear()
+            self._reserved_blocks = 0
+        if not continuous and not self._batch and self.blocks is not None:
+            self._batch_capacity = self.blocks.num_free_blocks
         if continuous and self.blocks is not None:
             for request in list(self.running):
                 if request not in self.running:
@@ -89,6 +94,17 @@ class Scheduler:
             if request.arrival_step > step:
                 break
             tokens = request.prompt_ids + request.output_ids
+            reservation = 0
+            if self.blocks is not None and not continuous:
+                final_length = min(
+                    self.config.max_seq_len,
+                    len(request.prompt_ids) + request.params.max_new_tokens - 1,
+                )
+                reservation = (final_length + self.config.block_size - 1) // self.config.block_size
+                if self._reserved_blocks + reservation > self._batch_capacity:
+                    if not self.running:
+                        raise ValueError("request exceeds available KV block capacity")
+                    break
             if self.blocks is not None:
                 try:
                     self.blocks.allocate(request.request_id, tokens)
@@ -107,6 +123,7 @@ class Scheduler:
             self.running.append(request)
             if not continuous:
                 self._batch.append(request)
+                self._reserved_blocks += reservation
             elif not self.config.chunked_prefill:
                 break
         return self.running.copy()
@@ -122,6 +139,7 @@ class Scheduler:
             for request in self._batch:
                 self.blocks.free(request.request_id)
         self._batch.clear()
+        self._reserved_blocks = 0
 
     def finish(self, request: Request) -> None:
         """Finish a request, releasing continuous-batch blocks immediately."""

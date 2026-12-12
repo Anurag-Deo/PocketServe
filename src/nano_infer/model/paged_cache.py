@@ -46,7 +46,7 @@ class PagedKVCache:
                 device=device,
                 dtype=torch.float16,
             )
-            if dtype == torch.int8
+            if dtype in (torch.int8, torch.float8_e4m3fn)
             else None
         )
 
@@ -54,6 +54,13 @@ class PagedKVCache:
     def num_blocks(self) -> int:
         """Return the number of physical blocks in the pool."""
         return self.pool.shape[2]
+
+    @property
+    def allocated_kv_bytes(self) -> int:
+        """Return the physical bytes allocated for KV values and their scales."""
+        pool_bytes = self.pool.numel() * self.pool.element_size()
+        scale_bytes = 0 if self.scales is None else self.scales.numel() * self.scales.element_size()
+        return pool_bytes + scale_bytes
 
     def reset(self) -> None:
         """Clear the cached keys and values."""

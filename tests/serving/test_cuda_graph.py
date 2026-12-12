@@ -6,7 +6,7 @@ from torch import Tensor
 
 from nano_infer.config import ModelConfig
 from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache
+from nano_infer.model.kv_cache import KVCache, StaticKVCache
 from nano_infer.model.paged_cache import PagedKVCache
 from nano_infer.serving.cuda_graph import DecodeGraphRunner
 
@@ -42,9 +42,36 @@ def test_padded_batch_matches_eager() -> None:
     model = AttentionModel()
     cache = _cache()
     expected = model(ids, positions, plan, cache)
-    actual = DecodeGraphRunner(model, cache, 4, 1, torch.device("cuda")).run(ids, positions, plan)
+    runner = DecodeGraphRunner(model, cache, 4, 1, torch.device("cuda"))
+    runner.capture_all()
+    actual = runner.run(ids, positions, plan)
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_static_bucket_miss_never_mutates_live_cache() -> None:
+    config = ModelConfig("test", 128, 1, 1, 1, 128, 128, 32, 1e-6, 10000, True)
+    cache = StaticKVCache(config, torch.device("cuda"), 2, 8)
+    ids = torch.tensor([7], device="cuda")
+    positions = torch.zeros(1, dtype=torch.int64, device="cuda")
+    plan = AttentionPlan(
+        positions,
+        torch.ones_like(positions),
+        torch.arange(2, device="cuda"),
+        positions,
+        cache_rows=positions,
+        is_decode=True,
+    )
+    x = torch.full((1, 1, 128), 7, dtype=torch.bfloat16, device="cuda")
+    cache.store(0, x, x, plan)
+    assert cache._storage is not None
+    before = cache._storage.clone()
+    runner = DecodeGraphRunner(AttentionModel(), cache, 2, 1, torch.device("cuda"))
+    with pytest.raises(RuntimeError, match="captur"):
+        runner.run(ids, positions, plan)
+    with pytest.raises(RuntimeError, match="captur"):
+        runner.capture_all()
+    torch.testing.assert_close(cache._storage, before, equal_nan=True)
 
 
 def test_every_bucket_size_is_captured() -> None:

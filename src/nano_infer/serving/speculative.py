@@ -5,6 +5,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
+from pathlib import Path
 
 import torch
 from torch import Tensor
@@ -44,6 +45,11 @@ class SpecResult:
     accepted_per_step: list[float]
     num_draft_tokens: int
     num_accepted_tokens: int
+    verification_elapsed_s: float
+    verification_emitted_tokens: int
+    step_logits: dict[int, Tensor]
+    target_forward_count: int
+    draft_forward_count: int
 
 
 def _accept(target: Tensor, draft: Tensor, tokens: Tensor, generator: torch.Generator) -> Tensor:
@@ -115,7 +121,15 @@ class SpeculativeDecoder:
 
     @torch._dynamo.config.patch(_COMPILE_CACHE_LIMITS)
     def __init__(
-        self, config: EngineConfig, eos_ids: frozenset[int], device: torch.device | None = None
+        self,
+        config: EngineConfig,
+        eos_ids: frozenset[int],
+        device: torch.device | None = None,
+        *,
+        model: Qwen3Model | None = None,
+        num_blocks: int | None = None,
+        draft_model: Qwen3Model | None = None,
+        draft_model_dir: Path | None = None,
     ) -> None:
         config.validate()
         if not config.spec_decode or config.kv_cache != "paged":
@@ -133,21 +147,33 @@ class SpeculativeDecoder:
         self.device = device or torch.device("cuda")
         if self.device.type != "cuda":
             raise ValueError("SpeculativeDecoder requires a CUDA device")
-        options = ModelOptions.from_engine(config)
-        if config.int4_method == "awq" and config.quant.startswith("int4"):
+        options = model.options if model is not None else ModelOptions.from_engine(config)
+        if model is None and config.int4_method == "awq" and config.quant.startswith("int4"):
             options = replace(options, calibration_prompts=default_calibration_prompts())
-        target_dir = resolve_model_dir(config.model_id)
-        draft_dir = resolve_model_dir(config.draft_model_id)
-        self.model_config = ModelConfig.from_pretrained(target_dir)
-        self.draft_config = ModelConfig.from_pretrained(draft_dir)
+        if model is None:
+            target_dir = resolve_model_dir(config.model_id)
+            self.model_config = ModelConfig.from_pretrained(target_dir)
+            weights = load_weights(target_dir, self.device)
+            self.model = Qwen3Model(self.model_config, weights, options).eval()
+            del weights
+        else:
+            self.model = model.eval()
+            self.model_config = model.config
+        draft_dir = None
+        if draft_model is None:
+            draft_dir = draft_model_dir or resolve_model_dir(config.draft_model_id)
+            self.draft_config = ModelConfig.from_pretrained(draft_dir)
+        else:
+            self.draft_config = draft_model.config
         if self.model_config.vocab_size != self.draft_config.vocab_size:
             raise ValueError("target and draft vocabularies must have the same size")
-        weights = load_weights(target_dir, self.device)
-        self.model = Qwen3Model(self.model_config, weights, options).eval()
-        del weights
-        weights = load_weights(draft_dir, self.device)
-        self.draft_model = Qwen3Model(self.draft_config, weights, options).eval()
-        del weights
+        if draft_model is None:
+            assert draft_dir is not None
+            weights = load_weights(draft_dir, self.device)
+            self.draft_model = Qwen3Model(self.draft_config, weights, options).eval()
+            del weights
+        else:
+            self.draft_model = draft_model.eval()
         self._warmup(self.model, self.model_config)
         self._warmup(self.draft_model, self.draft_config)
         torch.cuda.synchronize(self.device)
@@ -156,7 +182,8 @@ class SpeculativeDecoder:
         block_bytes = (
             self.model_config.kv_bytes_per_token + self.draft_config.kv_bytes_per_token
         ) * config.block_size
-        num_blocks = int(free * config.kv_pool_fraction) // block_bytes
+        if num_blocks is None:
+            num_blocks = int(free * config.kv_pool_fraction) // block_bytes
         if num_blocks < 1:
             raise ValueError("kv_pool_fraction leaves no room for both KV caches")
         self.target_cache = PagedKVCache(
@@ -219,33 +246,36 @@ class SpeculativeDecoder:
         timer: StepTimer,
         force_prefill: bool = False,
     ) -> Tensor:
-        def prepare() -> tuple[Tensor, Tensor, AttentionPlan]:
-            count = len(tokens) - start
+        count = len(tokens) - start
+        slots: list[int] = []
+        table: list[int] = []
+
+        def host() -> None:
+            nonlocal slots, table
+            reusable = blocks.computed_prefix(seq_id)
+            slots = [
+                -1 if start + i < reusable else slot
+                for i, slot in enumerate(blocks.slot_mapping(seq_id, start, count))
+            ]
+            table = blocks.block_table(seq_id)
+
+        prepared: tuple[Tensor, Tensor, AttentionPlan] | None = None
+
+        def prepare() -> None:
+            nonlocal prepared
+            # Device copies can wait for GPU work, so exclude them from both timers.
             ids = torch.tensor(tokens[start:], device=self.device, dtype=torch.int64)
             positions = torch.arange(start, len(tokens), device=self.device, dtype=torch.int64)
-            reusable = blocks.computed_prefix(seq_id)
-            slots = blocks.slot_mapping(seq_id, start, count)
             plan = AttentionPlan(
                 torch.tensor([start], device=self.device),
                 torch.tensor([count], device=self.device),
                 torch.tensor([0, count], device=self.device),
                 torch.arange(first_logit - start, count, device=self.device),
-                block_tables=torch.tensor(
-                    [blocks.block_table(seq_id)], device=self.device, dtype=torch.int32
-                ),
-                slot_mapping=torch.tensor(
-                    [-1 if start + i < reusable else slot for i, slot in enumerate(slots)],
-                    device=self.device,
-                ),
+                block_tables=torch.tensor([table], device=self.device, dtype=torch.int32),
+                slot_mapping=torch.tensor(slots, device=self.device),
                 is_decode=count == 1 and not force_prefill,
             )
-            return ids, positions, plan
-
-        prepared: tuple[Tensor, Tensor, AttentionPlan] | None = None
-
-        def host() -> None:
-            nonlocal prepared
-            prepared = prepare()
+            prepared = ids, positions, plan
 
         def forward() -> Tensor:
             assert prepared is not None
@@ -261,7 +291,11 @@ class SpeculativeDecoder:
                 return self.verification_graph.run(ids, positions, plan)
             return model(ids, positions, plan, cache)
 
-        _, logits = timer.measure(host, forward)
+        _, logits = timer.measure(host, forward, prepare_fn=prepare)
+        if model is self.model:
+            self._target_forward_count += 1
+        else:
+            self._draft_forward_count += 1
         blocks.mark_computed(seq_id, len(tokens))
         return logits
 
@@ -271,6 +305,8 @@ class SpeculativeDecoder:
         self,
         prompts: Sequence[Sequence[int]],
         params: SamplingParams | Sequence[SamplingParams] = _DEFAULT_SAMPLING,
+        *,
+        record_logits: bool = False,
     ) -> SpecResult:
         """Generate each prompt, stopping at EOS or its requested length."""
         parameters = [params] * len(prompts) if isinstance(params, SamplingParams) else list(params)
@@ -283,12 +319,16 @@ class SpeculativeDecoder:
         generations: list[Generation] = []
         rates: list[float] = []
         total_draft = total_accepted = peak_slots = peak_live = 0
+        verification_elapsed_ns = verification_emitted = 0
+        self._target_forward_count = self._draft_forward_count = 0
+        step_logits: dict[int, Tensor] = {}
         initial = self.target_blocks.cache_stats()
         torch.cuda.reset_peak_memory_stats(self.device)
         for seq_id, (prompt, param) in enumerate(zip(prompts, parameters, strict=True)):
             tokens = list(prompt)
             output: list[int] = []
             times: list[int] = []
+            recorded: list[Tensor] = []
             started = time.perf_counter_ns()
             target_allocated = draft_allocated = False
             try:
@@ -299,7 +339,59 @@ class SpeculativeDecoder:
                 target_done = min(self.target_blocks.computed_prefix(seq_id), len(tokens) - 1)
                 draft_done = min(self.draft_blocks.computed_prefix(seq_id), len(tokens) - 1)
                 reason = "length"
-                while len(output) < param.max_new_tokens and len(tokens) < self.config.max_seq_len:
+                verification_started: int | None = None
+                if param.max_new_tokens > 0 and len(tokens) < self.config.max_seq_len:
+                    logits = self._forward(
+                        self.model,
+                        self.target_cache,
+                        self.target_blocks,
+                        seq_id,
+                        tokens,
+                        target_done,
+                        len(tokens) - 1,
+                        timer,
+                        force_prefill=True,
+                    )
+                    target_done = len(tokens)
+                    first = int(sample(logits[:1], param, generator).item())
+                    if record_logits:
+                        recorded.append(logits[0].detach().clone())
+                    output.append(first)
+                    times.append(time.perf_counter_ns())
+                    if first in self.eos_ids:
+                        reason = "stop"
+                    elif (
+                        len(output) < param.max_new_tokens
+                        and len(tokens) + 1 < self.config.max_seq_len
+                    ):
+                        # Prefill both models before starting the decode-only wall clock.
+                        self._forward(
+                            self.draft_model,
+                            self.draft_cache,
+                            self.draft_blocks,
+                            seq_id,
+                            tokens,
+                            draft_done,
+                            len(tokens) - 1,
+                            timer,
+                            force_prefill=True,
+                        )
+                        draft_done = len(tokens)
+                        tokens.append(first)
+                        self.target_blocks.append_tokens(seq_id, [first])
+                        self.draft_blocks.append_tokens(seq_id, [first])
+                        # The draft prefill is asynchronous; its GPU work is not decode time.
+                        torch.cuda.synchronize(self.device)
+                        verification_started = time.perf_counter_ns()
+                slots = self.target_blocks.allocated_slots()
+                live = self.target_blocks.live_tokens()
+                if slots > peak_slots or (slots == peak_slots and live > peak_live):
+                    peak_slots, peak_live = slots, live
+                while (
+                    verification_started is not None
+                    and len(output) < param.max_new_tokens
+                    and len(tokens) < self.config.max_seq_len
+                ):
                     remaining = min(
                         param.max_new_tokens - len(output), self.config.max_seq_len - len(tokens)
                     )
@@ -382,6 +474,8 @@ class SpeculativeDecoder:
                     stamp = time.perf_counter_ns()
                     output.extend(proposed[:accepted])
                     times.extend([stamp] * accepted)
+                    if record_logits:
+                        recorded.extend(logits[index].detach().clone() for index in range(accepted))
                     if reason != "stop":
                         if chosen is None:
                             chosen = int(
@@ -389,19 +483,36 @@ class SpeculativeDecoder:
                                     logits[len(proposed) : len(proposed) + 1], param, generator
                                 ).item()
                             )
-                        tokens.append(chosen)
                         output.append(chosen)
                         times.append(time.perf_counter_ns())
-                        self.target_blocks.append_tokens(seq_id, [chosen])
-                        self.draft_blocks.append_tokens(seq_id, [chosen])
+                        if record_logits:
+                            recorded.append(logits[accepted].detach().clone())
                         if chosen in self.eos_ids:
                             reason = "stop"
+                        elif (
+                            len(output) < param.max_new_tokens
+                            and len(tokens) + 1 < self.config.max_seq_len
+                        ):
+                            tokens.append(chosen)
+                            self.target_blocks.append_tokens(seq_id, [chosen])
+                            self.draft_blocks.append_tokens(seq_id, [chosen])
+                        else:
+                            break
                     slots = self.target_blocks.allocated_slots()
                     live = self.target_blocks.live_tokens()
                     if slots > peak_slots or (slots == peak_slots and live > peak_live):
                         peak_slots, peak_live = slots, live
                     if reason == "stop":
                         break
+                if verification_started is not None:
+                    verification_elapsed_ns += time.perf_counter_ns() - verification_started
+                    verification_emitted += len(output) - 1
+                if record_logits:
+                    step_logits[seq_id] = (
+                        torch.stack(recorded).float().cpu()
+                        if recorded
+                        else torch.empty((0, self.model_config.vocab_size), dtype=torch.float32)
+                    )
                 gaps = [(b - a) / 1e6 for a, b in pairwise(times)]
                 generations.append(
                     Generation(
@@ -432,4 +543,9 @@ class SpeculativeDecoder:
             rates,
             total_draft,
             total_accepted,
+            verification_elapsed_ns / 1e9,
+            verification_emitted,
+            step_logits,
+            self._target_forward_count,
+            self._draft_forward_count,
         )

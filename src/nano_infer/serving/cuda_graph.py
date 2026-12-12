@@ -7,7 +7,7 @@ import torch
 from torch import Tensor
 
 from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache
+from nano_infer.model.kv_cache import KVCache, StaticKVCache
 from nano_infer.model.paged_cache import PagedKVCache
 
 
@@ -73,7 +73,9 @@ class DecodeGraphRunner:
         self._graphs[size] = _Captured(graph, ids, positions, plan, output)
 
     def capture_all(self) -> None:
-        """Capture every power-of-two bucket through the configured capacity."""
+        """Capture every power-of-two bucket before static cache rows become live."""
+        if isinstance(self.cache, StaticKVCache) and self.cache.has_live_entries:
+            raise RuntimeError("static decode graphs must be captured before cache rows are live")
         size = 1
         while size <= self.max_batch_size:
             if size not in self._graphs:
@@ -95,7 +97,7 @@ class DecodeGraphRunner:
             raise ValueError("decode batch is outside graph capacity")
         size = min(2 ** (count - 1).bit_length(), self.max_batch_size)
         if size not in self._graphs:
-            self._capture(size)
+            raise RuntimeError("decode graph bucket must be captured before requests are admitted")
         item = self._graphs[size]
         item.ids.zero_()
         item.ids[:count].copy_(ids)

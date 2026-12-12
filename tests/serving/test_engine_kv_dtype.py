@@ -108,7 +108,7 @@ def test_pool_bytes_follow_kv_dtype(
     )
     # Fraction accounts for the smaller eight-bit payload, yielding the same block count.
     caches = []
-    for dtype, fraction in (("bf16", 0.002), ("fp8", 0.001), ("int8", 0.0010625)):
+    for dtype, fraction in (("bf16", 0.002), ("fp8", 0.0010625), ("int8", 0.0010625)):
         flags = replace(_flags(dtype), kv_pool_fraction=fraction)  # type: ignore[arg-type]
         cache = make_engine(flags).cache
         assert isinstance(cache, PagedKVCache)
@@ -121,7 +121,7 @@ def test_pool_bytes_follow_kv_dtype(
             0 if cache.scales is None else cache.scales.numel() * cache.scales.element_size()
         )
 
-    assert size(fp8) == size(bf16) / 2
+    assert size(fp8) == size(bf16) * 0.53125
     assert size(int8) == size(bf16) * 0.53125
 
 

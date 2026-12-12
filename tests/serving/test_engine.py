@@ -160,7 +160,113 @@ def test_paged_pool_sizing_follows_largest_warmup_step(
         ),
         frozenset(),
     )
-    assert seen_at_read == [(20, [16, 1, 1, 1, 1])]
+    assert seen_at_read == [(19, [16, 1, 1, 1])]
+
+
+def test_static_paged_reserves_decode_blocks_before_admission(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    from nano_infer.model.paged_cache import PagedKVCache
+    from nano_infer.serving.block_manager import BlockManager
+
+    config = EngineConfig(
+        kv_cache="paged",
+        attn_backend="triton",
+        scheduler="static",
+        block_size=2,
+        max_batch_size=2,
+        max_seq_len=8,
+        kv_pool_fraction=0.002,
+    )
+    engine = make_engine(config, frozenset())
+    engine.cache = PagedKVCache(engine.model_config, engine.device, 2, block_size=2)
+    engine.blocks = BlockManager(2, 2)
+    result = engine.generate([[1, 2], [3, 4]], SamplingParams(max_new_tokens=2))
+    assert [g.token_steps for g in result.generations] == [[0, 1], [2, 3]]
+    assert [len(g.token_ids) for g in result.generations] == [2, 2]
+    assert result.num_waiting_at_end == 0
+
+
+def test_static_paged_warmup_uses_full_padded_batch(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nano_infer.model.qwen3 import Qwen3Model
+
+    seen: list[list[int]] = []
+    original = Qwen3Model.forward
+
+    def forward(
+        model: Qwen3Model, ids: Tensor, positions: Tensor, plan: AttentionPlan, cache: KVCache
+    ) -> Tensor:
+        seen.append(plan.tok_lens.tolist())
+        return original(model, ids, positions, plan, cache)
+
+    monkeypatch.setattr(Qwen3Model, "forward", forward)
+    make_engine(
+        EngineConfig(
+            kv_cache="paged",
+            attn_backend="triton",
+            scheduler="static",
+            max_batch_size=4,
+            max_seq_len=16,
+            kv_pool_fraction=0.002,
+        ),
+        frozenset(),
+    )
+    assert seen[0] == [16, 16, 16, 16]
+
+
+def test_concat_reports_actual_peak_kv_allocation(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    from dataclasses import replace
+
+    config = EngineConfig(kv_cache="static_cat", max_batch_size=2, max_seq_len=16)
+    dynamic = make_engine(config, frozenset())
+    static = make_engine(replace(config, kv_cache="static"), frozenset())
+    params = SamplingParams(max_new_tokens=2)
+    actual = dynamic.generate([[1, 2]], params)
+    fixed = static.generate([[1, 2]], params)
+    assert 0 < actual.kv.allocated_bytes < fixed.kv.allocated_bytes
+    assert actual.kv.allocated_bytes == 3 * dynamic.model_config.kv_bytes_per_token
+    assert fixed.kv.allocated_bytes == 32 * static.model_config.kv_bytes_per_token
+
+
+def test_engine_can_share_model_and_set_paged_capacity(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    from nano_infer.model.paged_cache import PagedKVCache
+
+    cfg = EngineConfig(
+        kv_cache="paged",
+        attn_backend="triton",
+        max_batch_size=1,
+        max_seq_len=16,
+        kv_pool_fraction=0.002,
+    )
+    original = make_engine(cfg, frozenset())
+    shared = LLMEngine(cfg, frozenset(), original.device, model=original.model, num_blocks=2)
+    assert shared.model is original.model
+    assert isinstance(shared.cache, PagedKVCache) and shared.cache.num_blocks == 2
+    result = shared.generate([[1, 2]], SamplingParams(max_new_tokens=3))
+    assert result.decode_step_indices == [1, 2]
+    assert result.peak_concurrent_requests == 1
+    assert result.decode_elapsed_s > 0
+    assert result.decode_emitted_tokens == 2
+
+
+def test_uncached_generation_reports_decode_steps(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    engine = make_engine(
+        EngineConfig(kv_cache="none", attn_backend="eager", max_batch_size=1, max_seq_len=16),
+        frozenset(),
+    )
+    result = engine.generate([[1, 2]], SamplingParams(max_new_tokens=3))
+    assert result.decode_step_indices == [1, 2]
+    assert len(result.decode_step_gpu_ms) == 2
+    assert result.decode_emitted_tokens == 2
 
 
 def test_awq_engine_calibrates_and_generates(

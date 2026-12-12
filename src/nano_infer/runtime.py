@@ -1,6 +1,8 @@
 """Measurement infrastructure: exclusive GPU use, telemetry, timing, result files."""
 
 import json
+import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -8,40 +10,67 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from fcntl import LOCK_EX, flock
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import IO, Any, Literal, TypeVar
 
 import pynvml
 import torch
 
 LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
 
-_held_locks: dict[Path, int] = {}
+_path_locks: dict[Path, threading.RLock] = {}
+_registry_lock = threading.Lock()
+_held_locks: dict[tuple[Path, int, int], tuple[int, IO[str]]] = {}
+
+
+def _reset_locks_after_fork() -> None:
+    global _path_locks, _registry_lock, _held_locks
+    # Inherited file descriptions otherwise keep the parent's flock alive in the child.
+    for _, handle in _held_locks.values():
+        handle.close()
+    _path_locks = {}
+    _registry_lock = threading.Lock()
+    _held_locks = {}
+
+
+os.register_at_fork(after_in_child=_reset_locks_after_fork)
 
 
 @contextmanager
 def gpu_lock(lock_path: Path = LOCK_PATH) -> Iterator[None]:
-    """Hold the GPU exclusively, so concurrent work never distorts a measurement.
-
-    The lock file lives in the Linux home directory, where file locking is reliable.
-    The lock is re-entrant within one process: `flock` works per file description, so a second
-    acquisition inside an already-locked scope would otherwise deadlock against itself.
-    """
-    if lock_path in _held_locks:
-        _held_locks[lock_path] += 1
+    """Hold an exclusive file lock, re-enterable only by its owning thread."""
+    lock_path = lock_path.resolve()
+    pid = os.getpid()
+    owner = (lock_path, pid, threading.get_ident())
+    with _registry_lock:
+        mutex = _path_locks.setdefault(lock_path, threading.RLock())
+    mutex.acquire()
+    try:
+        held = _held_locks.get(owner)
+        if held is None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = lock_path.open("w")
+            try:
+                flock(handle, LOCK_EX)
+            except BaseException:
+                handle.close()
+                raise
+            _held_locks[owner] = (1, handle)
+        else:
+            depth, handle = held
+            _held_locks[owner] = (depth + 1, handle)
         try:
             yield
         finally:
-            _held_locks[lock_path] -= 1
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # Closing the file releases the lock.
-    with lock_path.open("w") as handle:
-        flock(handle, LOCK_EX)
-        _held_locks[lock_path] = 1
-        try:
-            yield
-        finally:
-            del _held_locks[lock_path]
+            if os.getpid() == pid:
+                depth, handle = _held_locks[owner]
+                if depth == 1:
+                    del _held_locks[owner]
+                    handle.close()
+                else:
+                    _held_locks[owner] = (depth - 1, handle)
+    finally:
+        if os.getpid() == pid:
+            mutex.release()
 
 
 @dataclass(frozen=True)
@@ -194,11 +223,18 @@ class StepTimer:
         self._host_ms: list[float] = []
         self._events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
 
-    def measure(self, host_fn: Callable[[], T], gpu_fn: Callable[[], T2]) -> tuple[T, T2]:
-        """Run and time the host callback followed by the GPU callback."""
+    def measure(
+        self,
+        host_fn: Callable[[], T],
+        gpu_fn: Callable[[], T2],
+        prepare_fn: Callable[[], object] | None = None,
+    ) -> tuple[T, T2]:
+        """Time host and GPU callbacks, excluding optional input staging from both."""
         start_ns = time.perf_counter_ns()
         host_result = host_fn()
         self._host_ms.append((time.perf_counter_ns() - start_ns) / 1_000_000)
+        if prepare_fn is not None:
+            prepare_fn()
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         start.record()

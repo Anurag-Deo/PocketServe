@@ -50,9 +50,11 @@ def test_pool_bytes_halve(dtype: torch.dtype) -> None:
     base = PagedKVCache(config, torch.device("cuda"), 2)
     quant = PagedKVCache(config, torch.device("cuda"), 2, dtype=dtype)
     base_bytes = base.pool.numel() * base.pool.element_size()
+    assert quant.scales is not None
     quant_bytes = quant.pool.numel() * quant.pool.element_size()
-    if quant.scales is not None:
-        quant_bytes += quant.scales.numel() * quant.scales.element_size()
+    quant_bytes += quant.scales.numel() * quant.scales.element_size()
+    assert quant.allocated_kv_bytes == quant_bytes
+    assert quant_bytes == base_bytes // 2 + quant.scales.numel() * 2
     assert base_bytes / 2 <= quant_bytes <= base_bytes / 2 * 1.02
 
 
@@ -62,9 +64,8 @@ def _round_trip(dtype: torch.dtype, lower: float) -> float:
     values[::2] *= -1
     cache.store(1, values, values * 0.5, _plan(0, 4))
     result = cache.pool[1, :, 1, :4].float()
-    if dtype == torch.int8:
-        assert cache.scales is not None
-        result *= cache.scales[1, :, 1, :4, :, None].float()
+    assert cache.scales is not None
+    result *= cache.scales[1, :, 1, :4, :, None].float()
     expected = torch.stack((values, values * 0.5))
     return ((result - expected).abs() / expected.abs()).max().item()
 
@@ -72,6 +73,26 @@ def _round_trip(dtype: torch.dtype, lower: float) -> float:
 def test_fp8_round_trip_relative_error() -> None:
     """FP8 retains values in the specified magnitude range."""
     assert _round_trip(torch.float8_e4m3fn, 1) < 0.1
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("magnitude", [1000.0, 0.001])
+def test_scaled_extreme_values_and_attention(dtype: torch.dtype, magnitude: float) -> None:
+    """Both attention paths reconstruct values beyond FP8's direct range."""
+    cache = PagedKVCache(_config(), torch.device("cuda"), 2, dtype=dtype)
+    values = torch.linspace(0.5, 1.0, 32, device="cuda").reshape(2, 2, 8) * magnitude
+    keys = values * 0.5
+    cache.store(0, keys, values, _plan(0, 2))
+    assert cache.scales is not None
+    actual = cache.pool[0, :, 1, :2].float() * cache.scales[0, :, 1, :2, :, None].float()
+    reference = torch.stack((keys, values))
+    assert (actual - reference).abs().max().item() / reference.abs().max().item() < 0.08
+    query = torch.zeros((2, 4, 8), device="cuda")
+    prefill = cache.attention(query, keys, values, 0, _plan(0, 2), "triton")
+    decode = cache.attention(query[:1], keys[:1], values[:1], 0, _plan(1, 1, decode=True), "triton")
+    expected = torch.stack((values[0], values.mean(dim=0))).repeat_interleave(2, dim=1)
+    assert (prefill - expected).abs().max().item() / expected.abs().max().item() < 0.08
+    assert (decode[0] - expected[1]).abs().max().item() / expected.abs().max().item() < 0.08
 
 
 def test_int8_per_head_round_trip_relative_error() -> None:

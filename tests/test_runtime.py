@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import threading
 from dataclasses import asdict
 from fcntl import LOCK_EX, LOCK_NB, flock
 from multiprocessing.connection import Connection
@@ -12,7 +13,7 @@ import pynvml
 import pytest
 
 from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.runtime import ResultLine, gpu_lock, sample_gpu, write_result
+from nano_infer.runtime import ResultLine, StepTimer, gpu_lock, sample_gpu, write_result
 
 
 def _line(track: Literal["A", "B"]) -> ResultLine:
@@ -135,6 +136,103 @@ def test_gpu_lock_is_exclusive(tmp_path: Path) -> None:
         release.close()
         release_child.close()
     assert _can_take_lock_now(path)
+
+
+def test_gpu_lock_serializes_threads_and_preserves_nested_lock(tmp_path: Path) -> None:
+    """A competing thread cannot enter or release another thread's lock."""
+    path = tmp_path / "lock"
+    entered = threading.Event()
+    attempting = threading.Event()
+    release = threading.Event()
+
+    def contender() -> None:
+        attempting.set()
+        with gpu_lock(path):
+            entered.set()
+            assert release.wait(5)
+
+    with gpu_lock(path):
+        with gpu_lock(path):
+            assert not _can_take_lock_now(path)
+        worker = threading.Thread(target=contender)
+        worker.start()
+        assert attempting.wait(5)
+        assert not entered.wait(0.1)
+        assert not _can_take_lock_now(path)
+    try:
+        assert entered.wait(5)
+        assert not _can_take_lock_now(path)
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert _can_take_lock_now(path)
+
+
+def test_forked_child_does_not_inherit_reentrant_owner(tmp_path: Path) -> None:
+    """A child must acquire the file lock even when its parent holds it."""
+    path = tmp_path / "lock"
+    context = multiprocessing.get_context("fork")
+    parent, child = context.Pipe(duplex=False)
+    release_child, release = context.Pipe(duplex=False)
+    with gpu_lock(path):
+        process = context.Process(target=_hold_lock, args=(child, release_child, path))
+        process.start()
+        assert not parent.poll(0.2)
+    try:
+        assert parent.poll(5)
+        assert parent.recv() is True
+        assert not _can_take_lock_now(path)
+        release.send(True)
+        process.join(5)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join()
+        parent.close()
+        child.close()
+        release.close()
+        release_child.close()
+
+
+def test_step_timer_excludes_input_staging_from_both_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Staging waits are neither scheduler work nor part of the GPU event interval."""
+    clock = 0
+    calls: list[str] = []
+
+    class Event:
+        """Record event ordering without a GPU."""
+
+        def __init__(self, *, enable_timing: bool) -> None:
+            assert enable_timing
+
+        def record(self) -> None:
+            calls.append("event")
+
+    def host() -> str:
+        nonlocal clock
+        calls.append("host")
+        clock += 3_000_000
+        return "scheduled"
+
+    def prepare() -> None:
+        nonlocal clock
+        calls.append("prepare")
+        clock += 100_000_000
+
+    def gpu() -> str:
+        calls.append("gpu")
+        return "result"
+
+    monkeypatch.setattr("nano_infer.runtime.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr("nano_infer.runtime.torch.cuda.Event", Event)
+    timer = StepTimer()
+    assert timer.measure(host, gpu, prepare_fn=prepare) == ("scheduled", "result")
+    assert timer.host_ms() == [3.0]
+    assert calls == ["host", "prepare", "event", "gpu", "event"]
 
 
 def test_sample_gpu_reads_clock_power_temperature(monkeypatch: pytest.MonkeyPatch) -> None:
