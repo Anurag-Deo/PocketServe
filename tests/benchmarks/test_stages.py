@@ -10,7 +10,7 @@ from torch import Tensor
 
 from benchmarks import run_ablation
 from benchmarks.run_ablation import parse_overrides
-from benchmarks.stages import STAGES
+from benchmarks.stages import STAGES, run_matrix
 from nano_infer.config import EngineConfig, ModelConfig
 from nano_infer.model.paged_cache import PagedKVCache
 
@@ -48,6 +48,24 @@ def test_every_stage_has_a_runner() -> None:
     for stage_id in ("A6n", "A6", "A6c", "A7", "A6p", "BMAX"):
         assert STAGES[stage_id].gate == "lossy"
     assert STAGES["A12"].gate == "speculative"
+
+
+def test_isolated_matrix_contains_cache_and_fusion_comparisons() -> None:
+    """The matrix exposes both unfused bases and concatenating-cache comparison."""
+    a1 = run_matrix("A1")
+    assert any(not run.cumulative and run.flags.get("kv_cache") == "static_cat" for run in a1)
+    for stage in ("A5A", "A5B", "A5C", "A5"):
+        runs = [run for run in run_matrix(stage) if not run.cumulative]
+        assert {run.flags["compile"] for run in runs} == {"none", "inductor"}
+        assert all(run.flags["cuda_graph"] is False for run in runs)
+
+
+def test_run_matrix_emits_valid_effective_configs() -> None:
+    """Each advertised isolated or cumulative variant is accepted by the engine."""
+    for stage_id in STAGES:
+        for run in run_matrix(stage_id):
+            config = run_ablation._configure(stage_id, run.flags)
+            config.validate()
 
 
 def test_parse_overrides() -> None:
@@ -107,10 +125,10 @@ def test_gate_follows_effective_configuration() -> None:
 
 @pytest.mark.parametrize(
     ("dtype", "bytes_per_token"),
-    [(torch.bfloat16, 64), (torch.float8_e4m3fn, 32), (torch.int8, 48)],
+    [(torch.bfloat16, 64), (torch.float8_e4m3fn, 48), (torch.int8, 48)],
 )
 def test_paged_cache_accounting_includes_scales(dtype: torch.dtype, bytes_per_token: int) -> None:
-    """Reported allocation and live-token sizes include INT8 scale storage."""
+    """Reported allocation and live-token sizes include FP8 and INT8 scale storage."""
     model = ModelConfig("test", 8, 2, 2, 2, 4, 16, 16, 1e-6, 10000, True)
     cache = PagedKVCache(model, torch.device("cpu"), 3, dtype=dtype, block_size=16)
     allocated, live_token_bytes = run_ablation._paged_cache_bytes(cache, 16)
