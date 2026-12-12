@@ -232,8 +232,13 @@ def test_outcome_metadata_does_not_break_baseline_or_repeat_matching() -> None:
         "stage_id": "A12",
         "cumulative": True,
         "config_flags": {**config, "spec_decode": True, "spec_k": 4},
-        "variant": {**workload, "spec_k": 4, "oracle_exact_match_pct": 99.0,
-                    "oracle_near_ties": 1, "spec_agreement_pct": 100.0},
+        "variant": {
+            **workload,
+            "spec_k": 4,
+            "oracle_exact_match_pct": 99.0,
+            "oracle_near_ties": 1,
+            "spec_agreement_pct": 100.0,
+        },
         "decode_tok_s": 20.0,
     }
     repeat = {**row, "variant": {**row["variant"], "oracle_near_ties": 2}, "decode_tok_s": 40.0}
@@ -280,16 +285,35 @@ def test_concurrency_uses_observed_peak_and_separates_configurations() -> None:
         "e2e_p99_ms": 10.0,
     }
     rows = [
-        {**common, "batch_size": 4, "variant": {"concurrency": 16},
-         "max_concurrent_requests": 3, "total_tok_s": 10.0},
-        {**common, "batch_size": 4, "variant": {"concurrency": 16},
-         "max_concurrent_requests": 5, "total_tok_s": 20.0},
-        {**common, "batch_size": 8, "variant": {"concurrency": 16},
-         "max_concurrent_requests": 7, "total_tok_s": 30.0},
-        {**common, "batch_size": 8, "variant": {"workload": "shared_prefix"},
-         "max_concurrent_requests": 8, "total_tok_s": 999.0},
-        {**common, "batch_size": 8, "variant": {"workload": "interruption"},
-         "total_tok_s": 999.0},
+        {
+            **common,
+            "batch_size": 4,
+            "variant": {"concurrency": 16},
+            "max_concurrent_requests": 3,
+            "total_tok_s": 10.0,
+        },
+        {
+            **common,
+            "batch_size": 4,
+            "variant": {"concurrency": 16},
+            "max_concurrent_requests": 5,
+            "total_tok_s": 20.0,
+        },
+        {
+            **common,
+            "batch_size": 8,
+            "variant": {"concurrency": 16},
+            "max_concurrent_requests": 7,
+            "total_tok_s": 30.0,
+        },
+        {
+            **common,
+            "batch_size": 8,
+            "variant": {"workload": "shared_prefix"},
+            "max_concurrent_requests": 8,
+            "total_tok_s": 999.0,
+        },
+        {**common, "batch_size": 8, "variant": {"workload": "interruption"}, "total_tok_s": 999.0},
     ]
     fig = figure_concurrency(rows, "GPU")
     assert fig is not None
@@ -324,7 +348,9 @@ def test_quality_and_prefix_require_matching_workload_scope() -> None:
     from viz.generate_blog_assets import figure_prefix, figure_speed_quality
 
     quality = {"stage_id": "A6", "decode_tok_s": 20.0, "wikitext_ppl": 9.0}
-    assert figure_speed_quality([{**quality, "wikitext_ppl_scope": "quick_32_windows"}], "GPU") is None
+    assert (
+        figure_speed_quality([{**quality, "wikitext_ppl_scope": "quick_32_windows"}], "GPU") is None
+    )
     fig = figure_speed_quality([{**quality, "wikitext_ppl_scope": "full_stream"}], "GPU")
     assert fig is not None
     plt.close(fig)
@@ -345,15 +371,24 @@ def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
         config = {"quant": quant, "spec_decode": False}
         variant = {"domain": "code", "temperature": temperature}
         rows.append(
-            {"stage_id": "A6p", "cumulative": cumulative, "config_flags": config,
-             "variant": variant, "decode_tok_s": 10.0}
+            {
+                "stage_id": "A6p",
+                "cumulative": cumulative,
+                "config_flags": config,
+                "variant": variant,
+                "decode_tok_s": 10.0,
+            }
         )
         for k in (2, 4):
             for speed in (20.0, 40.0):
                 rows.append(
-                    {"stage_id": "A12", "cumulative": cumulative,
-                     "config_flags": {**config, "spec_decode": True, "spec_k": k},
-                     "variant": {**variant, "spec_k": k}, "decode_tok_s": speed}
+                    {
+                        "stage_id": "A12",
+                        "cumulative": cumulative,
+                        "config_flags": {**config, "spec_decode": True, "spec_k": k},
+                        "variant": {**variant, "spec_k": k},
+                        "decode_tok_s": speed,
+                    }
                 )
     fig = figure_speculation(rows, "GPU")
     assert fig is not None
@@ -364,7 +399,9 @@ def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
         for line in lines
     )
     assert any("bf16" in line.get_label() and "0.0" in line.get_label() for line in lines)
-    assert any("int4_triton" in line.get_label() and "isolated" in line.get_label() for line in lines)
+    assert any(
+        "int4_triton" in line.get_label() and "isolated" in line.get_label() for line in lines
+    )
     plt.close(fig)
 
 
@@ -373,10 +410,18 @@ def test_speculation_does_not_draw_without_matching_control() -> None:
 
     variant = {"domain": "code", "temperature": 0.0}
     rows = [
-        {"stage_id": "A6p", "config_flags": {"quant": "bf16"},
-         "variant": variant, "decode_tok_s": 10.0},
-        {"stage_id": "A12", "config_flags": {"quant": "int4_triton", "spec_k": 4},
-         "variant": {**variant, "spec_k": 4}, "decode_tok_s": 20.0},
+        {
+            "stage_id": "A6p",
+            "config_flags": {"quant": "bf16"},
+            "variant": variant,
+            "decode_tok_s": 10.0,
+        },
+        {
+            "stage_id": "A12",
+            "config_flags": {"quant": "int4_triton", "spec_k": 4},
+            "variant": {**variant, "spec_k": 4},
+            "decode_tok_s": 20.0,
+        },
     ]
     assert figure_speculation(rows, "GPU") is None
     assert "Baseline unavailable" in table_failures(rows, [], [], {})
@@ -393,7 +438,9 @@ def test_tables_show_configuration_and_skip_unevaluated_gate() -> None:
         "passed_gate": None,
     }
     for table in (table_track_a([row]), table_track_b([row])):
-        assert "run-123" in table and "int4_group_size" in table and "64" in table and "awq" in table
+        assert (
+            "run-123" in table and "int4_group_size" in table and "64" in table and "awq" in table
+        )
         assert "Configuration" in table and "Cumulative" in table
     assert "Correctness gate failed" not in table_failures([row], [], [], {})
 
