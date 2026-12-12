@@ -314,9 +314,14 @@ def test_generation_concurrency_can_be_below_batch_capacity(small_engine: LLMEng
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", ["fp8", "int8"])
-def test_quantized_kv_cache_engine(small_engine: LLMEngine, dtype: Literal["fp8", "int8"]) -> None:
+def test_quantized_kv_cache_engine(
+    small_engine: LLMEngine, dtype: Literal["fp8", "int8"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Automatic pool sizing budgets both packed values and their scales."""
+    free_bytes = 64 * 1024 * 1024
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_args: (free_bytes, free_bytes))
     flags = replace(small_engine.config, kv_dtype=dtype)
-    engine = LLMEngine(flags, frozenset(), small_engine.device, num_blocks=128)
+    engine = LLMEngine(flags, frozenset(), small_engine.device)
     assert isinstance(engine.cache, PagedKVCache)
     assert engine.cache.pool.dtype == {"fp8": torch.float8_e4m3fn, "int8": torch.int8}[dtype]
     dimensions = engine.model_config
@@ -327,11 +332,8 @@ def test_quantized_kv_cache_engine(small_engine: LLMEngine, dtype: Literal["fp8"
         * dimensions.num_kv_heads
         * (dimensions.head_dim + 2)
     )
-    assert engine.pool_free_vram_mb is not None
-    assert (
-        engine.cache.num_blocks
-        == int(engine.pool_free_vram_mb * (1024 * 1024) * flags.kv_pool_fraction) // per_block
-    )
+    assert engine.pool_free_vram_mb == 64
+    assert engine.cache.num_blocks == int(free_bytes * flags.kv_pool_fraction) // per_block
     result = engine.generate([[1, 2]], SamplingParams(max_new_tokens=2))
     assert len(result.generations[0].token_ids) == 2
 
