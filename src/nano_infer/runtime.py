@@ -15,18 +15,33 @@ import torch
 
 LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
 
+_held_locks: dict[Path, int] = {}
+
 
 @contextmanager
 def gpu_lock(lock_path: Path = LOCK_PATH) -> Iterator[None]:
     """Hold the GPU exclusively, so concurrent work never distorts a measurement.
 
     The lock file lives in the Linux home directory, where file locking is reliable.
+    The lock is re-entrant within one process: `flock` works per file description, so a second
+    acquisition inside an already-locked scope would otherwise deadlock against itself.
     """
+    if lock_path in _held_locks:
+        _held_locks[lock_path] += 1
+        try:
+            yield
+        finally:
+            _held_locks[lock_path] -= 1
+        return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     # Closing the file releases the lock.
     with lock_path.open("w") as handle:
         flock(handle, LOCK_EX)
-        yield
+        _held_locks[lock_path] = 1
+        try:
+            yield
+        finally:
+            del _held_locks[lock_path]
 
 
 @dataclass(frozen=True)

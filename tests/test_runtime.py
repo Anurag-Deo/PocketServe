@@ -154,3 +154,10 @@ def test_sample_gpu_reads_clock_power_temperature(monkeypatch: pytest.MonkeyPatc
         72,
         3,
     )
+
+
+def test_gpu_lock_is_reentrant_within_one_process(tmp_path: Path) -> None:
+    with gpu_lock(tmp_path / "lock") as outer:
+        assert outer is None
+        with gpu_lock(tmp_path / "lock"):
+            assert (tmp_path / "lock").exists()
