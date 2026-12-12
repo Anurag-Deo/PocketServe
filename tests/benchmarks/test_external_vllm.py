@@ -39,6 +39,11 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
         def reset_prefix_cache(self) -> bool:
             return True
 
+        def get_metrics(self) -> list[object]:
+            # Metrics polling consumes time after each output.
+            next(stamps)
+            return []
+
     modules = {
         "torch": SimpleNamespace(
             __version__="t", cuda=SimpleNamespace(get_device_name=lambda: "gpu")
@@ -48,7 +53,7 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
     }
     monkeypatch.setattr(external_vllm.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(external_vllm, "_driver_version", lambda: "driver")
-    stamps = iter([1.0, 2.0, 2.1, 2.3, 2.4, 3.0])
+    stamps = iter([1.0, 2.0, 2.1, 2.2, 2.3, 2.9, 3.0])
     monkeypatch.setattr(external_vllm.time, "perf_counter", lambda: next(stamps))
     args = Namespace(
         model="m",
@@ -57,6 +62,7 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
         concurrency=None,
         per_sequence=True,
         streaming=True,
+        workload_kind="variable",
     )
     result = external_vllm._run(
         args, [{"prompt_ids": [1, 2, 3], "max_new_tokens": 2, "temperature": 0.0}]
@@ -66,6 +72,10 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
     assert row["token_times_s"] == pytest.approx([2.1, 2.3])
     assert row["ttft_ms"] == pytest.approx(100)
     assert row["per_token_times_ms"] == pytest.approx([200])
+    assert row["wall_time_s"] == pytest.approx(0.3)
+    assert result["arrival_policy"] == "serial_service"
+    assert result["workload_kind"] == "variable"
+    assert len(result["workload_sha256"]) == 64
     assert result["total_tok_s"] == pytest.approx(2.5)
     assert "max_concurrent_requests" not in result
     assert "Running concurrency was unavailable" in result["notes"]
@@ -132,7 +142,7 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
     }
     monkeypatch.setattr(external_vllm.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(external_vllm, "_driver_version", lambda: "driver")
-    stamps = iter([10.0, 11.0, 12.0, 13.0, 14.0])
+    stamps = iter([10.0, 10.5, 11.0, 12.0, 13.0, 14.0])
     monkeypatch.setattr(external_vllm.time, "perf_counter", lambda: next(stamps))
     args = Namespace(
         model="m",
@@ -150,11 +160,12 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
         ],
     )
     first, second = result["per_request"]
-    assert first["arrival_time_s"] == second["arrival_time_s"] == 10.0
+    assert first["arrival_time_s"] == second["arrival_time_s"] == 10.5
     assert first["token_times_s"] == [11.0, 12.0]
     assert second["token_times_s"] == [11.0, 12.0, 13.0]
-    assert first["wall_time_s"] == 2.0 and second["wall_time_s"] == 3.0
-    assert first["ttft_ms"] == second["ttft_ms"] == 1000.0
+    assert first["wall_time_s"] == 1.5 and second["wall_time_s"] == 2.5
+    assert first["ttft_ms"] == second["ttft_ms"] == 500.0
+    assert result["arrival_policy"] == "burst_after_submission"
     assert first["per_token_times_ms"] == [1000.0]
     assert second["per_token_times_ms"] == [1000.0, 1000.0]
     assert result["max_concurrent_requests"] == 2
@@ -177,3 +188,19 @@ def test_streaming_cli_does_not_require_per_sequence(
     output = path / "result.json"
     external_vllm.main(["--input", str(source), "--output", str(output), "--streaming"])
     assert output.read_text().strip() == '{\n  "streaming": true\n}'
+
+
+def test_workload_hash_ignores_metadata_and_normalizes_temperature(tmp_path: object) -> None:
+    from pathlib import Path
+
+    path = Path(str(tmp_path)) / "workload.json"
+    path.write_text('[{"prompt_ids":[1,2],"max_new_tokens":3,"temperature":0,"stage":"A6"}]')
+    first, _ = external_vllm._load_workload(path)
+    path.write_text(
+        '[{"workload_kind":"variable","temperature":0.0,"max_new_tokens":3,"prompt_ids":[1,2]}]'
+    )
+    second, kind = external_vllm._load_workload(path)
+    assert kind == "variable"
+    assert external_vllm._workload_sha256(first) == external_vllm._workload_sha256(second)
+    second[0]["prompt_ids"] = [1, 3]
+    assert external_vllm._workload_sha256(first) != external_vllm._workload_sha256(second)

@@ -139,7 +139,7 @@ class ResultLine:
     gpu_clock_mhz: dict[str, int] | None = None
     gpu_power_w: float | None = None
     gpu_temp_c: int | None = None
-    throttled: bool = False
+    throttled: bool | None = False
     wikitext_ppl: float | None = None
     wikitext_ppl_scope: Literal["full_stream", "quick_32_windows"] | None = None
     kl_to_oracle: float | None = None

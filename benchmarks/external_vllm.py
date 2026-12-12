@@ -1,6 +1,7 @@
 """Run an offline reference workload with the separate official vLLM environment."""
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
@@ -31,12 +32,13 @@ def _gpu_lock() -> Iterator[None]:
         yield
 
 
-def _load_workload(path: Path) -> list[_Request]:
+def _load_workload(path: Path) -> tuple[list[_Request], str | None]:
     with path.open(encoding="utf-8") as handle:
         data: Any = json.load(handle)
     if not isinstance(data, list) or not data:
         raise ValueError("workload must be a non-empty JSON list")
     requests: list[_Request] = []
+    kinds: set[str | None] = set()
     for index, item in enumerate(data):
         if not isinstance(item, dict):
             raise ValueError(f"request {index} must be an object")
@@ -50,6 +52,10 @@ def _load_workload(path: Path) -> list[_Request]:
                 f"request {index} has a delayed arrival; offline generate "
                 "admits all requests together"
             )
+        kind = item.get("workload_kind")
+        if kind is not None and (not isinstance(kind, str) or not kind):
+            raise ValueError(f"request {index} workload_kind must be a non-empty string")
+        kinds.add(kind)
         ids = item["prompt_ids"]
         length = item["max_new_tokens"]
         temperature = item["temperature"]
@@ -70,7 +76,15 @@ def _load_workload(path: Path) -> list[_Request]:
         requests.append(
             {"prompt_ids": ids, "max_new_tokens": length, "temperature": float(temperature)}
         )
-    return requests
+    if len(kinds) != 1:
+        raise ValueError("workload_kind must agree across all requests")
+    return requests, next(iter(kinds))
+
+
+def _workload_sha256(requests: list[_Request]) -> str:
+    """Hash normalized request content, independent of input metadata and formatting."""
+    content = json.dumps(requests, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def _driver_version() -> str:
@@ -166,17 +180,18 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
                 engine.add_request("benchmark", prompt, sampling)
                 token_times: list[float] = []
                 output = None
+                completion: float | None = None
                 while engine.has_unfinished_requests():
                     for current in engine.step():
                         stamp = time.perf_counter() - request_start
                         count = len(current.outputs[0].token_ids)
                         token_times.extend([stamp] * (count - len(token_times)))
                         output = current
+                        completion = stamp
                     sample_running()
-                if output is None:
+                if output is None or completion is None:
                     raise RuntimeError("vLLM produced no output for the streaming request")
-                elapsed = time.perf_counter() - request_start
-                record(output, request, elapsed, token_times, request_start)
+                record(output, request, completion, token_times, request_start)
             else:
                 output = llm.generate([prompt], [sampling], use_tqdm=False)[0]
                 elapsed = time.perf_counter() - request_start
@@ -192,9 +207,10 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             token_times_by_id[request_id] = []
             # add_request returns an internal ID, but RequestOutput uses the external ID.
             engine.add_request(request_id, prompt, sampling)
+        arrival = time.perf_counter()
         while engine.has_unfinished_requests():
             outputs = engine.step()
-            stamp = time.perf_counter() - start
+            stamp = time.perf_counter() - arrival
             for output in outputs:
                 request_id = output.request_id
                 token_times = token_times_by_id[request_id]
@@ -207,7 +223,7 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             raise RuntimeError("vLLM did not produce a final output for every streaming request")
         for request_id, index in indices.items():
             output, completion = completed[request_id]
-            record(output, requests[index], completion, token_times_by_id[request_id], start)
+            record(output, requests[index], completion, token_times_by_id[request_id], arrival)
     else:
         outputs = llm.generate(prompts, params, use_tqdm=False)
         batch_elapsed = time.perf_counter() - start
@@ -229,6 +245,14 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
         "max_model_len": options["max_model_len"],
         "concurrency": args.concurrency,
         "per_sequence": args.per_sequence,
+        "arrival_policy": (
+            "serial_service"
+            if args.per_sequence
+            else "burst_after_submission"
+            if args.streaming
+            else "burst_before_submission"
+        ),
+        "workload_sha256": _workload_sha256(requests),
         "ignore_eos": True,
         "num_requests": len(requests),
         "total_generated_tokens": generated,
@@ -255,6 +279,8 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             )
         ),
     }
+    if getattr(args, "workload_kind", None) is not None:
+        result["workload_kind"] = args.workload_kind
     if max_concurrent_requests is not None:
         result["max_concurrent_requests"] = max_concurrent_requests
     return result
@@ -283,7 +309,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.per_sequence and args.concurrency not in (None, 1):
         parser.error("--per-sequence cannot be combined with concurrency greater than 1")
     try:
-        requests = _load_workload(args.input)
+        requests, args.workload_kind = _load_workload(args.input)
     except (OSError, ValueError) as exc:
         parser.error(f"cannot read workload {args.input}: {exc}")
     with _gpu_lock():

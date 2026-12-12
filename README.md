@@ -104,7 +104,7 @@ Generated from the recorded runs:
 - [Track A data](results/track_a.jsonl), [Track B data](results/track_b.jsonl) — raw measurements and configurations
 - [vLLM reference data](results/reference/) — per-request BF16 timings, including observed concurrency
 
-The reference sweep submits the same 64 variable-length requests at caps of 1, 4, 8, 16, 32, and 64. Plot observed active requests, not the configured cap: a cap of 64 does not imply 64 simultaneous requests fit in the KV pool. Latency includes queueing for the arrival burst.
+The reference sweep submits the same 64 variable-length requests at caps of 1, 4, 8, 16, 32, and 64. Plot observed active requests, not the configured cap: a cap of 64 does not imply 64 simultaneous requests fit in the KV pool. Latency includes queueing. The archived vLLM serving sweep starts its latency clock before submission; PocketServe starts it after enqueue. New vLLM streaming runs use the post-submission boundary. The archived vLLM A12 domain latencies are serial service latencies, not comparable to PocketServe's burst latency.
 
 ## Correctness gates
 
