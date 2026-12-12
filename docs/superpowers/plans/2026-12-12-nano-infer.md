@@ -89,7 +89,7 @@ Validation rules: `kv_cache="none"` requires `scheduler="single"`; `scheduler="c
 | A4 | `cuda_graph: true` |
 | A5 | `triton_fusions: [rmsnorm, qknorm_rope, swiglu]` |
 | A5A, A5B, A5C | A4 plus exactly one of the three fusions |
-| A6n | A5 with `quant: int4_naive` |
+| A6n | A5 with `quant: int4_naive` and `compile: none` (Inductor is not traced through the unpack-then-matmul path) |
 | A6 | A5 with `quant: int4_triton` |
 | A6c | A5 with `quant: fp8` |
 | A7 | A5 with `kv_cache: paged`, `attn_backend: triton`, `kv_dtype: fp8` |
@@ -140,7 +140,8 @@ class AttentionPlan:
     logit_positions: Tensor          # [num_logits] int64, packed positions whose hidden state gets the output projection
     cache_rows: Tensor | None = None # static cache: [num_seqs] int64 row per sequence; None for "none" and "paged"
     block_tables: Tensor | None = None   # paged: [num_seqs, max_blocks] int32
-    slot_mapping: Tensor | None = None   # paged: [num_tokens] int64 flat pool slot per packed token
+    slot_mapping: Tensor | None = None   # paged: [num_tokens] int64 flat pool slot per packed token; -1 = padding token, never stored
+    is_decode: bool | None = None        # True when every sequence has one new token; None = infer (graph callers must set it)
     @property
     def num_tokens(self) -> int
 
@@ -161,6 +162,7 @@ class ModelOptions:
     fusions: frozenset[Fusion] = frozenset()
     quant: QuantMode = "bf16"
     int4_group_size: int = 128
+    attn_backend: AttnBackend = "sdpa"
     @classmethod
     def from_engine(cls, config: EngineConfig) -> ModelOptions
 
@@ -220,8 +222,11 @@ class BlockManager:
     def num_free_blocks(self) -> int
     def can_allocate(self, num_tokens: int) -> bool
     def allocate(self, seq_id: int, token_ids: Sequence[int]) -> list[int]       # block table; prefix cache reuses matching full blocks
-    def append_tokens(self, seq_id: int, token_ids: Sequence[int]) -> list[int]   # new block table; raises OutOfBlocksError
-    def truncate(self, seq_id: int, new_len: int) -> list[int]                    # drop tokens past new_len; returns new block table
+    def append_tokens(self, seq_id: int, token_ids: Sequence[int], cacheable: bool = True) -> list[int]
+    # new block table; raises OutOfBlocksError; cacheable=False (draft tokens awaiting verification): full blocks are not hashed, so never shared
+def commit(self, seq_id: int, num_tokens: int) -> None        # hash every full block below num_tokens that is not hashed yet
+def truncate(self, seq_id: int, new_len: int) -> list[int]    # drop tokens past new_len; returns new block table
+    # into a block shared with another sequence: ValueError; into a block hashed only by this sequence: remove its hash
     def free(self, seq_id: int) -> None
     def block_table(self, seq_id: int) -> list[int]
     def slot_mapping(self, seq_id: int, start: int, num_tokens: int) -> list[int] # flat slots (C4 layout)
@@ -236,13 +241,17 @@ class BlockManager:
 class Oracle:
     prompts: list[list[int]]; prefill_logits: Tensor   # [8, vocab] float32, last prompt position
     greedy_tokens: Tensor                              # [8, 64] int64
+    step_top_ids: Tensor                               # [8, 64, 16] int64: 16 highest IDs of the distribution that produced token j, per step j
+    step_top_logits: Tensor                            # [8, 64, 16] float32: their logits, descending
     wikitext_ppl: float; wikitext_tokens: Tensor       # [N] int64, WikiText-2 test split
 def oracle_path(results_dir: Path) -> Path             # results/oracle/oracle.pt
 def build_oracle(model_id: str, results_dir: Path) -> Oracle   # Hugging Face transformers; command: uv run --group oracle python -m nano_infer.eval.correctness --build-oracle
 def load_oracle(results_dir: Path) -> Oracle
 @dataclass(frozen=True)
 class GateReport: passed: bool; exact_match_pct: float; max_logit_diff: float; near_ties: int; detail: str
-def check_lossless(tokens: Tensor, prefill_logits: Tensor, oracle: Oracle) -> GateReport   # tokens [8, n <= 64]; rule in spec 7.6
+def check_lossless(tokens: Tensor, step_logits: Tensor, oracle: Oracle) -> GateReport
+    # tokens [8, n <= 64]; step_logits [8, n, vocab] float32: the stage's logits for each generated token. Rule in spec 7.6,
+    # with margin = oracle top-1 minus top-2 at the diverging step and noise = largest logit difference over the oracle's 16 IDs on steps 0..j
 # quality.py
 def perplexity(model_fn: Callable[[Tensor], Tensor], tokens: Tensor, window: int = 2048) -> float
    # model_fn(ids [1, L] int64) -> log-softmax probabilities [L, vocab] float32; non-overlapping windows; predicts positions 1..L-1
@@ -275,6 +284,8 @@ class ResultLine:   # every key of spec 8.3 is a field; optional ones default to
     exact_match_pct: float | None = None; spec_acceptance_rate: float | None = None
     prefix_cache_hit_pct: float | None = None; num_kv_blocks: int | None = None
     pool_free_vram_mb: float | None = None; variant: dict[str, object] | None = None
+    weights_mb: float | None = None; kv_cache_mb: float | None = None; kv_live_mb: float | None = None
+    # weights read per decode token; all KV storage allocated (static cache or paged pool); KV storage holding live tokens
     itl_timeline_ms: list[float] | None = None; passed_gate: bool = False; notes: str = ""
     def to_dict(self) -> dict[str, object]
 def new_run_id() -> str
@@ -283,6 +294,8 @@ def load_hardware(results_dir: Path) -> Hardware                # results/hardwa
 @dataclass(frozen=True)
 class Hardware: gpu_name: str; copy_bandwidth_gbs: float; bf16_tflops: float; fp8_tflops: float | None
                 scaled_mm_supported: bool; sdpa_backends: list[str]; sdpa_default_kernel: str; triton_version: str
+                bf16_weight_bytes: int; int4_weight_bytes: int            # weight bytes read per decode token, for Qwen3-1.7B
+                roofline_bf16_tok_s: float; roofline_int4_tok_s: float    # copy bandwidth divided by each
 class StepTimer:   # per-step GPU time (CUDA events) and host scheduler time
     def measure(self, host_fn: Callable[[], T], gpu_fn: Callable[[], T2]) -> tuple[T, T2]
     def gpu_ms(self) -> list[float]; def host_ms(self) -> list[float]
