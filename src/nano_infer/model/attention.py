@@ -20,6 +20,7 @@ class AttentionPlan:
     cache_rows: Tensor | None = None
     block_tables: Tensor | None = None
     slot_mapping: Tensor | None = None
+    # An explicit flag wins; otherwise infer once outside capture, or use prefill while capturing.
     is_decode: bool | None = None
 
     @property

@@ -4,18 +4,39 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from nano_infer.config import QuantMode
+from nano_infer.kernels.w4a16_gemv_triton import int4_matmul
+from nano_infer.quant.pack_int4 import PackedInt4, pack_int4, unpack_int4
+
 
 class Linear(nn.Module):
-    """A bias-free linear projection backed by a BF16 weight."""
+    """Bias-free BF16 or groupwise INT4 projection."""
 
     def __init__(self, weight: Tensor) -> None:
         """Register a checkpoint matrix without copying it."""
         super().__init__()
-        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.weight: Tensor | PackedInt4 = nn.Parameter(weight, requires_grad=False)
+        self.quant: QuantMode = "bf16"
+
+    def quantize(self, mode: QuantMode, group_size: int, scale: Tensor | None = None) -> None:
+        """Replace the BF16 matrix with its packed INT4 representation."""
+        if mode not in ("int4_naive", "int4_triton") or not isinstance(self.weight, Tensor):
+            raise ValueError("quantize requires a BF16 linear and an INT4 mode")
+        packed = pack_int4(self.weight, group_size, scale)
+        del self.weight
+        self.weight = packed
+        self.quant = mode
 
     def forward(self, x: Tensor) -> Tensor:
         """Project the last dimension of x."""
-        return F.linear(x, self.weight)
+        if isinstance(self.weight, Tensor):
+            return F.linear(x, self.weight)
+        if self.quant == "int4_naive":
+            return F.linear(x, unpack_int4(self.weight))
+        if self.quant == "int4_triton":
+            shape = x.shape[:-1]
+            return int4_matmul(x.reshape(-1, x.shape[-1]), self.weight).reshape(*shape, -1)
+        raise ValueError(f"Unsupported model quantization: {self.quant}")
 
 
 def rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
