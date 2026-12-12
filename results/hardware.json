@@ -1,8 +1,8 @@
 {
   "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
-  "copy_bandwidth_gbs": 302.16921682655254,
-  "bf16_tflops": 26.80808211342241,
-  "fp8_tflops": 100.92735536670199,
+  "copy_bandwidth_gbs": 328.034852857469,
+  "bf16_tflops": 38.24903411219018,
+  "fp8_tflops": 133.01836017023362,
   "scaled_mm_supported": true,
   "sdpa_backends": [
     "FLASH_ATTENTION",
@@ -10,10 +10,11 @@
     "MATH",
     "CUDNN_ATTENTION"
   ],
-  "sdpa_default_kernel": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 64, 4, cutlass::bfloat16_t> >, false, false, false, false, true, true, false, false>(pytorch_flash::Flash_fwd_params)",
+  "sdpa_default_kernel": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 64, 4, cutlass::bfloat16_t> >, false, true, false, false, true, true, false, false>(pytorch_flash::Flash_fwd_params)",
   "triton_version": "3.9.0",
   "bf16_weight_bytes": 3441149952,
   "int4_weight_bytes": 1371260928,
-  "roofline_bf16_tok_s": 87.81053457171534,
-  "roofline_int4_tok_s": 220.3586572449562
+  "roofline_bf16_tok_s": 95.327102112134,
+  "roofline_int4_tok_s": 239.2213226230486,
+  "sdpa_decode_kernel": "void pytorch_flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 128, 4, cutlass::bfloat16_t> >, false, false, false, false, true, false, true, false>(pytorch_flash::Flash_fwd_params) (supported backends: FLASH_ATTENTION, EFFICIENT_ATTENTION, MATH, CUDNN_ATTENTION)"
 }

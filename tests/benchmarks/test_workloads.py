@@ -7,6 +7,8 @@ import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from benchmarks.workloads import (
+    SHAREGPT_REVISION,
+    download_sharegpt,
     interruption,
     shared_prefix_mix,
     speculative_domain,
@@ -29,10 +31,120 @@ def corpus(tmp_path: Path) -> tuple[Path, Tokenizer]:
     return path, tokenizer
 
 
-@pytest.mark.parametrize("length", [128, 1024, 4096])
-def test_track_a_prompt_has_requested_length(corpus: tuple[Path, Tokenizer], length: int) -> None:
-    path, tokenizer = corpus
-    assert len(track_a_prompt(length, tokenizer, seed=7, data_path=path)) == length
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("operation is not supported", True),
+        ("dtype unsupported", True),
+        ("CUDA out of memory", False),
+        ("invalid argument", False),
+    ],
+)
+def test_probe_classifies_runtime_errors(message: str, expected: bool) -> None:
+    from benchmarks.hardware_roofline import _is_unsupported
+
+    assert _is_unsupported(RuntimeError(message)) is expected
+
+
+def test_sdpa_probe_uses_engine_prefill_and_decode_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from benchmarks import hardware_roofline
+
+    shapes: list[tuple[int, int]] = []
+    causal: list[bool] = []
+
+    def inputs(query: int, context: int) -> tuple[object, object, object]:
+        shapes.append((query, context))
+        return object(), object(), object()
+
+    def attention(*args: object, **kwargs: object) -> None:
+        causal.append(bool(kwargs["is_causal"]))
+
+    class Profiler:
+        def __enter__(self) -> "Profiler":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def events(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(name="kernel", device_type=SimpleNamespace(name="CUDA"))]
+
+    monkeypatch.setattr(hardware_roofline, "_attention_inputs", inputs)
+    monkeypatch.setattr(hardware_roofline, "sdpa_kernel", lambda *_: nullcontext())
+    monkeypatch.setattr(hardware_roofline.F, "scaled_dot_product_attention", attention)
+    monkeypatch.setattr(hardware_roofline.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(hardware_roofline, "profile", lambda **_: Profiler())
+    backends, prefill, decode = hardware_roofline._sdpa_probe()
+    assert shapes == [(128, 128), (1, 4096)]
+    assert causal == [True] * 5 + [False] * 5
+    assert len(backends) == 4 and prefill == "kernel" and "kernel" in decode
+
+
+def test_microbench_rows_record_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+
+    from benchmarks import microbench_ops
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(microbench_ops, "gpu_lock", lambda: nullcontext())
+    monkeypatch.setattr(microbench_ops.torch.cuda, "get_device_name", lambda: "Test GPU")
+    monkeypatch.setattr(microbench_ops.torch, "compile", lambda fn: fn)
+    monkeypatch.setattr(microbench_ops.torch, "randn", lambda *args, **kwargs: object())
+    monkeypatch.setattr(microbench_ops.torch, "randn_like", lambda *args, **kwargs: object())
+    monkeypatch.setattr(microbench_ops.torch, "arange", lambda *args, **kwargs: object())
+    monkeypatch.setattr(microbench_ops, "_measure", lambda fn: (1.0, 2.0))
+    microbench_ops.main()
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "results/microbench.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == 18 and all(row["gpu_name"] == "Test GPU" for row in rows)
+
+
+def test_sdpa_probe_propagates_unexpected_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+
+    from benchmarks import hardware_roofline
+
+    monkeypatch.setattr(hardware_roofline, "_attention_inputs", lambda *_: (None, None, None))
+    monkeypatch.setattr(hardware_roofline, "sdpa_kernel", lambda *_: nullcontext())
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(hardware_roofline.F, "scaled_dot_product_attention", fail)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        hardware_roofline._sdpa_probe()
+
+
+@pytest.mark.parametrize("length", [128, 1024, 4096, 8192])
+def test_track_a_prompt_has_requested_length(monkeypatch: pytest.MonkeyPatch, length: int) -> None:
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    prompt = track_a_prompt(length)
+    assert len(prompt) == length
+    assert prompt == track_a_prompt(length)
+    assert all(0 <= token < 151936 for token in prompt)
+
+
+def test_track_a_prompt_rejects_unlisted_length() -> None:
+    with pytest.raises(ValueError):
+        track_a_prompt(129)
+
+
+def test_download_records_pinned_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def download(
+        repo_id: str, filename: str, *, repo_type: str, revision: str, local_dir: Path
+    ) -> str:
+        assert revision == SHAREGPT_REVISION
+        (local_dir / filename).write_text("[]", encoding="utf-8")
+        return str(local_dir / filename)
+
+    monkeypatch.setattr("benchmarks.workloads.hf_hub_download", download)
+    download_sharegpt(tmp_path)
+    assert json.loads((tmp_path / "manifest.json").read_text())["revision"] == SHAREGPT_REVISION
 
 
 @pytest.mark.parametrize("domain", ["code", "qa", "creative"])
@@ -85,8 +197,8 @@ def test_short_conversations_are_not_joined_into_a_prompt(corpus: tuple[Path, To
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="128"):
-        track_a_prompt(128, tokenizer, seed=2, data_path=path)
+    with pytest.raises(ValueError, match="1024"):
+        variable_mix(tokenizer, seed=2, data_path=path)
 
 
 def test_interruption_arrives_at_step_80(corpus: tuple[Path, Tokenizer]) -> None:

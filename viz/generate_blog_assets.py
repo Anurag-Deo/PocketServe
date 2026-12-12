@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,48 @@ A_STAGES = (
     "A12",
 )
 B_STAGES = ("B8", "B9", "B10", "B11a", "B11b", "BMAX")
+BASELINES = {
+    "A1": "A0",
+    "A2": "A1",
+    "A3": "A2",
+    "A4": "A3",
+    "A5A": "A4",
+    "A5B": "A4",
+    "A5C": "A4",
+    "A5": "A4",
+    "A6n": "A5",
+    "A6": "A5",
+    "A6c": "A5",
+    "A7": "A5",
+    "A6p": "A6",
+    "A12": "A6p",
+    "B9": "B8",
+    "B10": "B9",
+    "B11a": "B10",
+    "B11b": "B11a",
+    "BMAX": "B11b",
+}
+STAGE_CHANGES = {
+    "A1": {"kv_cache"},
+    "A2": {"attn_backend"},
+    "A3": {"compile"},
+    "A4": {"cuda_graph"},
+    "A5A": {"triton_fusions"},
+    "A5B": {"triton_fusions"},
+    "A5C": {"triton_fusions"},
+    "A5": {"triton_fusions"},
+    "A6n": {"quant", "compile", "int4_group_size", "int4_method"},
+    "A6": {"quant", "int4_group_size", "int4_method"},
+    "A6c": {"quant"},
+    "A7": {"kv_cache", "attn_backend", "kv_dtype"},
+    "A6p": {"kv_cache", "attn_backend"},
+    "A12": {"spec_decode", "spec_k", "draft_model_id"},
+    "B9": {"kv_cache", "attn_backend"},
+    "B10": {"scheduler", "cuda_graph"},
+    "B11a": {"prefix_cache"},
+    "B11b": {"chunked_prefill", "max_num_batched_tokens"},
+    "BMAX": {"quant", "kv_dtype", "int4_group_size", "int4_method"},
+}
 
 
 def _rows(path: Path) -> list[Row]:
@@ -100,18 +143,85 @@ def _matching_rows(rows: list[Row], stage: str, key: str) -> list[Row]:
 
 
 def _workload_matches(a: Row, b: Row) -> bool:
-    return all(
-        a.get(k) == b.get(k)
-        for k in ("gpu_name", "prompt_len", "gen_len", "batch_size", "num_requests")
+    fields = (
+        "gpu_name",
+        "track",
+        "prompt_len",
+        "gen_len",
+        "batch_size",
+        "num_requests",
+        "cumulative",
+        "workload",
+        "workload_kind",
+        "temperature",
+        "domain",
     )
+    if any(a.get(key) != b.get(key) for key in fields):
+        return False
+    av, bv = a.get("variant") or {}, b.get("variant") or {}
+    return {k: v for k, v in av.items() if k != "spec_k"} == {
+        k: v for k, v in bv.items() if k != "spec_k"
+    }
 
 
-def _baseline(row: Row, rows: list[Row], stage: str, *, match_quant: bool = True) -> Row | None:
-    matches = [r for r in _matching_rows(rows, stage, "decode_tok_s") if _workload_matches(row, r)]
-    config = row.get("config_flags", {})
-    if match_quant and isinstance(config, dict) and "quant" in config:
-        matches = [r for r in matches if r.get("config_flags", {}).get("quant") == config["quant"]]
-    return matches[-1] if matches else None
+def _baseline(
+    row: Row,
+    rows: list[Row],
+    stage: str,
+    *,
+    metric: str = "decode_tok_s",
+    extra_changes: frozenset[str] = frozenset(),
+) -> Row | None:
+    changed = STAGE_CHANGES.get(str(row.get("stage_id")), set()) | extra_changes
+    config = row.get("config_flags") or {}
+    matches = []
+    for candidate in _matching_rows(rows, stage, metric):
+        other = candidate.get("config_flags") or {}
+        if _workload_matches(row, candidate) and all(
+            config.get(key) == other.get(key) for key in (config.keys() | other.keys()) - changed
+        ):
+            matches.append(candidate)
+    if not matches:
+        return None
+    result = dict(matches[0])
+    result[metric] = statistics.median(float(match[metric]) for match in matches)
+    return result
+
+
+def _ladder_baseline(row: Row, rows: list[Row], metric: str) -> tuple[str | None, Row | None]:
+    stage = str(row.get("stage_id"))
+    primary = BASELINES.get(stage)
+    candidates = [primary] if primary else []
+    if stage == "A7":
+        candidates.append("A6")
+    if row.get("cumulative") is False and stage in {
+        "A3",
+        "A4",
+        "A5A",
+        "A5B",
+        "A5C",
+        "A5",
+        "A6n",
+        "A6",
+        "A6c",
+    }:
+        candidates.append("A2")
+    for candidate in candidates:
+        base = _baseline(row, rows, candidate, metric=metric)
+        if base is not None:
+            return candidate, base
+    return primary, None
+
+
+def _median_measurement(row: Row, rows: list[Row], metric: str) -> float:
+    matches = [
+        r[metric]
+        for r in _matching_rows(rows, str(row.get("stage_id")), metric)
+        if _workload_matches(row, r)
+        and r.get("variant") == row.get("variant")
+        and r.get("config_flags") == row.get("config_flags")
+    ]
+    return statistics.median(matches)
 
 
 def figure_track_a(rows: list[Row], hardware: Row, gpu: str) -> Figure | None:
@@ -195,7 +305,8 @@ def figure_operations(rows: list[Row], gpu: str) -> Figure | None:
     data = [
         r
         for r in rows
-        if _number(r, "us_p50") is not None
+        if r.get("gpu_name") == gpu
+        and _number(r, "us_p50") is not None
         and r.get("op")
         and r.get("impl")
         and r.get("num_tokens") is not None
@@ -300,7 +411,7 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
             concurrency = _number(row, "batch_size")
             source = "batch size"
         if concurrency is not None and (
-            _number(row, "total_tok_s") is not None or _number(row, "itl_p99_ms") is not None
+            _number(row, "total_tok_s") is not None or _number(row, "e2e_p99_ms") is not None
         ):
             groups[(str(row.get("stage_id", "?")), source)].append((concurrency, row))
     if not groups:
@@ -308,7 +419,7 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
     fig, axes = plt.subplots(1, 2, figsize=(11, 5))
     for i, ((stage, source), group) in enumerate(groups.items()):
         group.sort(key=lambda item: item[0])
-        for ax, metric in zip(axes, ("total_tok_s", "itl_p99_ms"), strict=True):
+        for ax, metric in zip(axes, ("total_tok_s", "e2e_p99_ms"), strict=True):
             points = [(x, row) for x, row in group if _number(row, metric) is not None]
             if points:
                 ax.plot(
@@ -319,7 +430,7 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
                     label=f"{stage} ({source})",
                 )
     axes[0].set_ylabel("Total tokens / second")
-    axes[1].set_ylabel("99th percentile inter-token latency (ms)")
+    axes[1].set_ylabel("99th percentile end-to-end latency (ms)")
     for ax in axes:
         ax.set_xlabel("Concurrent requests or batch size (see legend)")
     axes[0].legend(frameon=False, ncol=2, fontsize=8)
@@ -395,7 +506,13 @@ def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
             and base
             and base["decode_tok_s"] > 0
         ):
-            points.append((domain, float(k), row["decode_tok_s"] / base["decode_tok_s"]))
+            points.append(
+                (
+                    domain,
+                    float(k),
+                    _median_measurement(row, rows, "decode_tok_s") / base["decode_tok_s"],
+                )
+            )
     if not points:
         return None
     fig, ax = plt.subplots(figsize=(9, 5))
@@ -508,7 +625,7 @@ def _table(rows: list[Row], columns: tuple[tuple[str, str], ...]) -> str:
 def table_track_a(rows: list[Row]) -> str:
     """Render every Track A measurement without hiding variants or failures."""
     return "# Track A\n\n" + _table(
-        rows,
+        _with_speedups(rows, "decode_tok_s"),
         (
             ("stage_id", "Stage"),
             ("gpu_name", "GPU"),
@@ -516,6 +633,7 @@ def table_track_a(rows: list[Row]) -> str:
             ("cumulative", "Cumulative"),
             ("variant", "Variant"),
             ("decode_tok_s", "Decode tok/s"),
+            ("speedup", "Speedup vs baseline"),
             ("ttft_ms", "TTFT ms"),
             ("mbu_pct", "MBU %"),
             ("peak_vram_mb", "Peak VRAM MiB"),
@@ -533,7 +651,7 @@ def table_track_a(rows: list[Row]) -> str:
 def table_track_b(rows: list[Row]) -> str:
     """Render every Track B measurement without hiding variants or failures."""
     return "# Track B\n\n" + _table(
-        rows,
+        _with_speedups(rows, "total_tok_s"),
         (
             ("stage_id", "Stage"),
             ("gpu_name", "GPU"),
@@ -541,6 +659,8 @@ def table_track_b(rows: list[Row]) -> str:
             ("num_requests", "Requests"),
             ("variant", "Variant"),
             ("total_tok_s", "Total tok/s"),
+            ("speedup", "Speedup vs baseline"),
+            ("e2e_p99_ms", "End-to-end p99 ms"),
             ("ttft_ms", "TTFT ms"),
             ("itl_p99_ms", "ITL p99 ms"),
             ("peak_vram_mb", "Peak VRAM MiB"),
@@ -553,6 +673,17 @@ def table_track_b(rows: list[Row]) -> str:
             ("notes", "Notes"),
         ),
     )
+
+
+def _with_speedups(rows: list[Row], metric: str) -> list[Row]:
+    enriched = []
+    for row in rows:
+        _, base = _ladder_baseline(row, rows, metric)
+        speedup: float | str = "unavailable"
+        if base and base[metric] > 0 and _number(row, metric) is not None:
+            speedup = _median_measurement(row, rows, metric) / base[metric]
+        enriched.append({**row, "speedup": speedup})
+    return enriched
 
 
 def table_failures(a: list[Row], b: list[Row], microbench: list[Row], hardware: Row) -> str:
@@ -568,27 +699,45 @@ def table_failures(a: list[Row], b: list[Row], microbench: list[Row], hardware: 
                     "detail": row.get("notes", ""),
                 }
             )
-        baseline_stage = (
-            "A5"
-            if stage == "A6n"
-            else "A6p"
-            if stage == "A12"
-            else "B8"
-            if stage == "B10" and row.get("batch_size") == 1
-            else None
-        )
-        if baseline_stage and _number(row, "decode_tok_s") is not None:
-            baseline = _baseline(
-                row, a if stage.startswith("A") else b, baseline_stage, match_quant=stage != "A6n"
-            )
-            if baseline and row["decode_tok_s"] < baseline["decode_tok_s"]:
+        metric = "decode_tok_s" if stage.startswith("A") else "total_tok_s"
+        source = a if stage.startswith("A") else b
+        baseline_stage, baseline = _ladder_baseline(row, source, metric)
+        if baseline_stage and _number(row, metric) is not None:
+            if baseline is None:
                 findings.append(
                     {
                         "result": stage,
-                        "finding": f"Slower than {baseline_stage}",
+                        "finding": "Baseline unavailable",
                         "detail": (
-                            f"{row['decode_tok_s']:.2f} vs {baseline['decode_tok_s']:.2f} "
-                            f"decode tok/s; variant {_cell(row.get('variant'))}"
+                            f"No comparable {baseline_stage}; variant {_cell(row.get('variant'))}"
+                        ),
+                    }
+                )
+            else:
+                measured = _median_measurement(row, source, metric)
+                if measured < baseline[metric]:
+                    findings.append(
+                        {
+                            "result": stage,
+                            "finding": f"Slower than {baseline_stage}",
+                            "detail": (
+                                f"{measured:.2f} vs {baseline[metric]:.2f} {metric}; "
+                                f"variant {_cell(row.get('variant'))}"
+                            ),
+                        }
+                    )
+        if stage == "B10" and row.get("batch_size") == 1 and _number(row, metric) is not None:
+            baseline = _baseline(
+                row, b, "B8", metric=metric, extra_changes=frozenset(STAGE_CHANGES["B9"])
+            )
+            if baseline and _median_measurement(row, b, metric) < baseline[metric]:
+                measured = _median_measurement(row, b, metric)
+                findings.append(
+                    {
+                        "result": stage,
+                        "finding": "Slower than B8",
+                        "detail": (
+                            f"{measured:.2f} vs {baseline[metric]:.2f} {metric}; batch size 1"
                         ),
                     }
                 )
@@ -599,19 +748,29 @@ def table_failures(a: list[Row], b: list[Row], microbench: list[Row], hardware: 
             r
             for r in microbench
             if r.get("op") == row.get("op")
-            and r.get("run_id") == row.get("run_id")
+            and r.get("gpu_name") == row.get("gpu_name")
             and r.get("num_tokens") == row.get("num_tokens")
             and r.get("impl") in ("compile", "compiled", "inductor")
             and _number(r, "us_p50") is not None
         ]
-        if matches and row["us_p50"] > matches[-1]["us_p50"]:
+        triton = [
+            r["us_p50"]
+            for r in microbench
+            if r.get("op") == row.get("op")
+            and r.get("gpu_name") == row.get("gpu_name")
+            and r.get("num_tokens") == row.get("num_tokens")
+            and r.get("impl") == "triton"
+            and _number(r, "us_p50") is not None
+        ]
+        compiled = statistics.median(r["us_p50"] for r in matches) if matches else None
+        measured = statistics.median(triton)
+        if compiled is not None and measured > compiled:
             findings.append(
                 {
                     "result": str(row.get("op")),
                     "finding": "Triton slower than Inductor",
                     "detail": (
-                        f"{row['us_p50']:.2f} vs {matches[-1]['us_p50']:.2f} µs; "
-                        f"{row.get('num_tokens')} tokens"
+                        f"{measured:.2f} vs {compiled:.2f} µs; {row.get('num_tokens')} tokens"
                     ),
                 }
             )
@@ -623,8 +782,9 @@ def table_failures(a: list[Row], b: list[Row], microbench: list[Row], hardware: 
                 "detail": "Hardware probe reports scaled_mm_supported=false",
             }
         )
+    unique = list({json.dumps(finding, sort_keys=True): finding for finding in findings}.values())
     return "# What failed\n\n" + _table(
-        findings, (("result", "Result"), ("finding", "Finding"), ("detail", "Details"))
+        unique, (("result", "Result"), ("finding", "Finding"), ("detail", "Details"))
     )
 
 
@@ -644,10 +804,11 @@ def generate_assets(results_dir: Path) -> None:
     tables = results_dir / "tables"
     figures.mkdir(parents=True, exist_ok=True)
     tables.mkdir(parents=True, exist_ok=True)
-    (tables / "track_a.md").write_text(table_track_a(all_a), encoding="utf-8")
-    (tables / "track_b.md").write_text(table_track_b(all_b), encoding="utf-8")
+    microbench = [r for r in microbench if r.get("gpu_name") == gpu]
+    (tables / "track_a.md").write_text(table_track_a(a), encoding="utf-8")
+    (tables / "track_b.md").write_text(table_track_b(b), encoding="utf-8")
     (tables / "what_failed.md").write_text(
-        table_failures(all_a, all_b, microbench, hardware), encoding="utf-8"
+        table_failures(a, b, microbench, hardware), encoding="utf-8"
     )
     plots = (
         lambda: figure_track_a(a, hardware, gpu),

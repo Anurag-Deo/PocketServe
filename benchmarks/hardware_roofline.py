@@ -53,35 +53,61 @@ def _attention_inputs(
     return q, k, v
 
 
-def _sdpa_probe() -> tuple[list[str], str]:
-    shapes = [_attention_inputs(128, 128), _attention_inputs(1, 4096)]
+def _is_unsupported(exc: RuntimeError) -> bool:
+    message = str(exc).lower()
+    return ("not supported" in message or "unsupported" in message) and any(
+        subject in message
+        for subject in (
+            "operation",
+            "dtype",
+            "datatype",
+            "data type",
+            "bfloat16",
+            "float8",
+            "float16",
+            "float32",
+            "backend",
+            "scaled_mm",
+            "attention",
+        )
+    )
+
+
+def _sdpa_probe() -> tuple[list[str], str, str]:
+    shapes = [(_attention_inputs(128, 128), True), (_attention_inputs(1, 4096), False)]
     backends = [
         SDPBackend.FLASH_ATTENTION,
         SDPBackend.EFFICIENT_ATTENTION,
         SDPBackend.MATH,
         SDPBackend.CUDNN_ATTENTION,
     ]
-    supported: list[str] = []
-    for backend in backends:
-        try:
-            with sdpa_kernel(backend):
-                for q, k, v in shapes:
-                    F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
-                torch.cuda.synchronize()
-        except RuntimeError:
-            continue
-        supported.append(str(backend).split(".")[-1])
-    q, k, v = shapes[0]
-    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-        F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
-        torch.cuda.synchronize()
-    events = prof.events()
-    if events is None:
-        raise RuntimeError("Profiler did not capture SDPA events")
-    kernels = [event.name for event in events if event.device_type.name == "CUDA"]
-    if not kernels:
-        raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
-    return supported, kernels[0]
+    supported_by_shape: list[list[str]] = []
+    default_kernels: list[str] = []
+    for (q, k, v), causal in shapes:
+        supported: list[str] = []
+        for backend in backends:
+            try:
+                with sdpa_kernel(backend):
+                    F.scaled_dot_product_attention(q, k, v, enable_gqa=True, is_causal=causal)
+                    torch.cuda.synchronize()
+            except RuntimeError as exc:
+                if not _is_unsupported(exc):
+                    raise
+                continue
+            supported.append(str(backend).split(".")[-1])
+        supported_by_shape.append(supported)
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            F.scaled_dot_product_attention(q, k, v, enable_gqa=True, is_causal=causal)
+            torch.cuda.synchronize()
+        events = prof.events()
+        if events is None:
+            raise RuntimeError("Profiler did not capture SDPA events")
+        kernels = [event.name for event in events if event.device_type.name == "CUDA"]
+        if not kernels:
+            raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
+        default_kernels.append(kernels[0])
+    decode = f"{default_kernels[1]} (supported backends: {', '.join(supported_by_shape[1])})"
+    return supported_by_shape[0], default_kernels[0], decode
 
 
 def _copy_bandwidth() -> float:
@@ -111,8 +137,9 @@ def _matmul_throughput() -> tuple[float, float | None, bool]:
         )
         fp8_tflops = 2 * n**3 / (fp8_ms / 1000) / 1e12
         scaled_mm_supported = True
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        if not _is_unsupported(exc):
+            raise
     return bf16_tflops, fp8_tflops, scaled_mm_supported
 
 
@@ -120,7 +147,7 @@ def measure_hardware(config: ModelConfig) -> Hardware:
     """Measure the current GPU; the caller must hold the GPU lock."""
     bandwidth = _copy_bandwidth()
     bf16_tflops, fp8_tflops, scaled_mm_supported = _matmul_throughput()
-    backends, kernel = _sdpa_probe()
+    backends, kernel, decode_kernel = _sdpa_probe()
     bf16_bytes, int4_bytes = weight_bytes(config)
     return Hardware(
         gpu_name=torch.cuda.get_device_name(),
@@ -130,6 +157,7 @@ def measure_hardware(config: ModelConfig) -> Hardware:
         scaled_mm_supported=scaled_mm_supported,
         sdpa_backends=backends,
         sdpa_default_kernel=kernel,
+        sdpa_decode_kernel=decode_kernel,
         triton_version=triton.__version__,
         bf16_weight_bytes=bf16_bytes,
         int4_weight_bytes=int4_bytes,

@@ -68,6 +68,7 @@ def main() -> None:
     with gpu_lock(), torch.inference_mode():
         run_id = uuid4().hex
         timestamp = datetime.now(UTC).isoformat()
+        gpu_name = torch.cuda.get_device_name()
         compiled_rms = torch.compile(_rmsnorm)
         compiled_qk = torch.compile(_qknorm_rope)
         compiled_swiglu = torch.compile(_swiglu)
@@ -123,6 +124,7 @@ def main() -> None:
                     lines.append(
                         {
                             "op": op,
+                            "gpu_name": gpu_name,
                             "impl": impl,
                             "num_tokens": rows,
                             "us_p50": p50,

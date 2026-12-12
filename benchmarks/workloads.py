@@ -7,10 +7,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TypedDict
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 
 REPO_ID = "anon8231489123/ShareGPT_Vicuna_unfiltered"
+SHAREGPT_REVISION = "192ab2185289094fc556ec8ce5ce1e8e587154ca"
 FILENAME = "ShareGPT_V3_unfiltered_cleaned_split.json"
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
@@ -30,17 +31,18 @@ def download_sharegpt(data_dir: Path = DATA_DIR) -> Path:
     path = data_dir / FILENAME
     manifest_path = data_dir / "manifest.json"
     if path.is_file() and manifest_path.is_file():
-        return path
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("revision") == SHAREGPT_REVISION:
+            return path
     try:
-        revision = HfApi().dataset_info(REPO_ID).sha
-        if not revision:
-            raise RuntimeError("ShareGPT Hub response did not include a revision")
         data_dir.mkdir(parents=True, exist_ok=True)
         hf_hub_download(
-            REPO_ID, FILENAME, repo_type="dataset", revision=revision, local_dir=data_dir
+            REPO_ID, FILENAME, repo_type="dataset", revision=SHAREGPT_REVISION, local_dir=data_dir
         )
         manifest_path.write_text(
-            json.dumps({"repo_id": REPO_ID, "revision": revision, "filename": FILENAME}, indent=2)
+            json.dumps(
+                {"repo_id": REPO_ID, "revision": SHAREGPT_REVISION, "filename": FILENAME}, indent=2
+            )
             + "\n",
             encoding="utf-8",
         )
@@ -89,14 +91,14 @@ def _span(tokens: list[int], length: int, rng: random.Random) -> list[int]:
     return tokens[start : start + length]
 
 
-def track_a_prompt(
-    length: int, tokenizer: Tokenizer, seed: int = 0, data_path: Path | None = None
-) -> list[int]:
-    """Return a seeded ShareGPT prompt containing exactly the requested number of tokens."""
-    if length < 1:
-        raise ValueError("prompt length must be positive")
-    rng = random.Random(seed)
-    return _span(_pool(tokenizer, rng, data_path, length), length, rng)
+def track_a_prompt(length: int) -> list[int]:
+    """Return a fixed, versioned ShareGPT token sequence for a supported length."""
+    if length not in (128, 1024, 4096, 8192):
+        raise ValueError(f"Unsupported Track A prompt length: {length}")
+    path = Path(__file__).parent / "prompts" / "track_a_prompts.json"
+    with path.open(encoding="utf-8") as handle:
+        prompts: dict[str, list[int]] = json.load(handle)
+    return prompts[str(length)][:length]
 
 
 def variable_mix(
