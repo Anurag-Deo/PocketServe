@@ -9,6 +9,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Regenerable binary outputs of the oracle and the profiler.
-results/oracle/*.pt
+# Profiler traces are large and regenerate from results/traces with profile_step.py.
 results/traces/

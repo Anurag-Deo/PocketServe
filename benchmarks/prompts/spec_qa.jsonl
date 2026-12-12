@@ -1,0 +1,8 @@
+{"name":"dns","text":"Explain DNS resolution from browser cache to authoritative server, including caching and failure modes. Produce at least 300 tokens of output."}
+{"name":"transactions","text":"Explain database transaction isolation levels using a concrete example of concurrent updates. Produce at least 300 tokens of output."}
+{"name":"tcp","text":"Explain TCP congestion control and how it differs from flow control, using a worked example. Produce at least 300 tokens of output."}
+{"name":"locking","text":"Explain deadlock and how lock ordering can prevent it, including an example and limitations. Produce at least 300 tokens of output."}
+{"name":"hashing","text":"Explain hash tables, collision handling, resizing, and the impact of poor hash functions. Produce at least 300 tokens of output."}
+{"name":"containers","text":"Explain how Linux namespaces and control groups contribute different kinds of container isolation. Produce at least 300 tokens of output."}
+{"name":"consensus","text":"Explain why distributed consensus systems use quorums, including a failure scenario and trade-offs. Produce at least 300 tokens of output."}
+{"name":"caches","text":"Explain write-through and write-back caches, including consistency, latency, and recovery considerations. Produce at least 300 tokens of output."}

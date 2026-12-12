@@ -1,0 +1,8 @@
+{"name":"lru","text":"Write a Python implementation of an LRU cache with tests and explain the complexity. Produce at least 300 tokens of output."}
+{"name":"parser","text":"Write a Python function that parses a CSV-like line with quoted fields, plus tests and an explanation. Produce at least 300 tokens of output."}
+{"name":"retry","text":"Write a Python retry decorator with exponential backoff, type hints, examples, and tests. Produce at least 300 tokens of output."}
+{"name":"graph","text":"Write a Python topological sort function that detects cycles, with type hints and tests. Produce at least 300 tokens of output."}
+{"name":"intervals","text":"Write a Python function to merge overlapping intervals and include representative tests and a complexity discussion. Produce at least 300 tokens of output."}
+{"name":"async_queue","text":"Write a Python asynchronous worker pool with bounded concurrency and graceful error handling, and explain its design. Produce at least 300 tokens of output."}
+{"name":"trie","text":"Write a Python trie supporting insert, membership, and prefix lookup, with tests and a discussion of trade-offs. Produce at least 300 tokens of output."}
+{"name":"stream","text":"Write a Python generator that computes a rolling mean over a stream, handling invalid window sizes, and include tests. Produce at least 300 tokens of output."}
