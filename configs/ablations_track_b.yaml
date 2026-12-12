@@ -1,0 +1,6 @@
+B8: &b8 {kv_cache: static, attn_backend: sdpa, scheduler: static, max_batch_size: 8}
+B9: &b9 {<<: *b8, kv_cache: paged, attn_backend: triton}
+B10: &b10 {<<: *b9, scheduler: continuous, cuda_graph: true}
+B11a: &b11a {<<: *b10, prefix_cache: true}
+B11b: &b11b {<<: *b11a, chunked_prefill: true}
+BMAX: {<<: *b11b, quant: int4_triton, kv_dtype: fp8}

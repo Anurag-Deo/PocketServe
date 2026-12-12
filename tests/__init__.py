@@ -1,1 +1,1 @@
-"""Tests for nano-infer. Subdirectories that are packages keep their tests from shadowing repository packages."""
+"""Tests for nano-infer. A package tree keeps test folders from shadowing repository packages."""
