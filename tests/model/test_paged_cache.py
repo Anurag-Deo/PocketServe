@@ -76,3 +76,35 @@ def test_decode_attention_captures_in_cuda_graph() -> None:
     graph.replay()
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual[1], torch.zeros_like(actual[1]), rtol=0, atol=0)
+
+
+def test_attention_decides_mode_once_per_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated layers and interleaved plans reuse each pass's mode decision."""
+    from nano_infer.config import ModelConfig
+    from nano_infer.model.attention import AttentionPlan
+    from nano_infer.model.paged_cache import PagedKVCache
+
+    config = ModelConfig("test", 16, 2, 1, 1, 16, 16, 16, 1e-6, 10000.0, False)
+    device = torch.device("cuda")
+    cache = PagedKVCache(config, device, 1)
+    q = torch.ones((1, 1, 16), device=device)
+    plan = AttentionPlan(
+        past_lens=torch.tensor([0], device=device),
+        tok_lens=torch.tensor([1], device=device),
+        cu_seqlens=torch.tensor([0, 1], device=device),
+        logit_positions=torch.tensor([0], device=device),
+        block_tables=torch.tensor([[0]], device=device, dtype=torch.int32),
+    )
+    other = replace(plan)
+    original_all = torch.all
+    decisions = 0
+
+    def count_all(value: torch.Tensor) -> torch.Tensor:
+        nonlocal decisions
+        decisions += 1
+        return original_all(value)
+
+    monkeypatch.setattr(torch, "all", count_all)
+    for current in (plan, other, plan, other):
+        cache.attention(q, q, q, 0, current, "triton")
+    assert decisions == 2

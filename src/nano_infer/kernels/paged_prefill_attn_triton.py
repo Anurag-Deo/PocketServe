@@ -24,44 +24,49 @@ def _prefill_kernel(
     QS1: tl.constexpr,
     QS2: tl.constexpr,
     BS: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
+    TABLE_STRIDE_0: tl.constexpr,
+    TABLE_STRIDE_1: tl.constexpr,
+    NUM_SEQS: tl.constexpr,
     BD: tl.constexpr,
     BK: tl.constexpr,
 ):
     query_index = tl.program_id(0)
-    seq = tl.program_id(1)
-    head = tl.program_id(2)
+    head = tl.program_id(1)
+    lo = 0
+    hi = NUM_SEQS
+    while lo < hi:
+        mid = (lo + hi) // 2
+        end = tl.load(cu_seqlens + mid + 1)
+        if end <= query_index:
+            lo = mid + 1
+        else:
+            hi = mid
+    seq = lo
     start = tl.load(cu_seqlens + seq)
-    end = tl.load(cu_seqlens + seq + 1)
-    if query_index < end - start:
-        past = tl.load(past_lens + seq)
-        limit = past + query_index + 1
-        dim = tl.arange(0, BD)
-        query = tl.load(q + (start + query_index) * QS0 + head * QS1 + dim * QS2, dim < D, 0).to(
-            tl.float32
-        )
-        kv_head = head // (QH // KH)
-        maximum = tl.full((), float("-inf"), tl.float32)
-        denominator = tl.full((), 0.0, tl.float32)
-        numerator = tl.full((BD,), 0.0, tl.float32)
-        for begin in range(0, limit, BK):
-            pos = begin + tl.arange(0, BK)
-            valid = pos < limit
-            block = tl.load(tables + seq * TABLE_WIDTH + pos // BS, valid, 0)
-            offsets = ((block * BS + pos % BS) * KH + kv_head)[:, None] * D + dim[None, :]
-            key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
-            value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
-            score = tl.sum(key * query[None, :], axis=1) * (1.0 / tl.sqrt(float(D)))
-            score = tl.where(valid, score, float("-inf"))
-            new_max = tl.maximum(maximum, tl.max(score, axis=0))
-            alpha = tl.exp(maximum - new_max)
-            weights = tl.exp(score - new_max)
-            numerator = numerator * alpha + tl.sum(value * weights[:, None], axis=0)
-            denominator = denominator * alpha + tl.sum(weights, axis=0)
-            maximum = new_max
-        tl.store(
-            output + ((start + query_index) * QH + head) * D + dim, numerator / denominator, dim < D
-        )
+    past = tl.load(past_lens + seq)
+    limit = past + query_index - start + 1
+    dim = tl.arange(0, BD)
+    query = tl.load(q + query_index * QS0 + head * QS1 + dim * QS2, dim < D, 0).to(tl.float32)
+    kv_head = head // (QH // KH)
+    maximum = tl.full((), float("-inf"), tl.float32)
+    denominator = tl.full((), 0.0, tl.float32)
+    numerator = tl.full((BD,), 0.0, tl.float32)
+    for begin in range(0, limit, BK):
+        pos = begin + tl.arange(0, BK)
+        valid = pos < limit
+        block = tl.load(tables + seq * TABLE_STRIDE_0 + (pos // BS) * TABLE_STRIDE_1, valid, 0)
+        offsets = ((block * BS + pos % BS) * KH + kv_head)[:, None] * D + dim[None, :]
+        key = tl.load(keys + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
+        value = tl.load(values + offsets, valid[:, None] & (dim[None, :] < D), 0).to(tl.float32)
+        score = tl.sum(key * query[None, :], axis=1) * (1.0 / tl.sqrt(float(D)))
+        score = tl.where(valid, score, float("-inf"))
+        new_max = tl.maximum(maximum, tl.max(score, axis=0))
+        alpha = tl.exp(maximum - new_max)
+        weights = tl.exp(score - new_max)
+        numerator = numerator * alpha + tl.sum(value * weights[:, None], axis=0)
+        denominator = denominator * alpha + tl.sum(weights, axis=0)
+        maximum = new_max
+    tl.store(output + (query_index * QH + head) * D + dim, numerator / denominator, dim < D)
 
 
 def paged_prefill_attention_reference(
@@ -99,7 +104,7 @@ def paged_prefill_attention(
         raise ValueError("query heads must be divisible by KV heads")
     output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if tokens:
-        _prefill_kernel[(tokens, block_tables.shape[0], q_heads)](
+        _prefill_kernel[(tokens, q_heads)](
             q,
             k_cache,
             v_cache,
@@ -114,7 +119,9 @@ def paged_prefill_attention(
             q.stride(1),
             q.stride(2),
             block_size,
-            block_tables.shape[1],
+            block_tables.stride(0),
+            block_tables.stride(1),
+            block_tables.shape[0],
             triton.next_power_of_2(dim),
             32,
             num_warps=4,  # type: ignore[call-arg]

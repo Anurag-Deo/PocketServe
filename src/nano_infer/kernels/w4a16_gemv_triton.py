@@ -45,11 +45,12 @@ def _decode_split(
         Z + ns[:, None] * (K // G) + groups[None, :], (ns[:, None] < N) & (ks[None, :] < K), 0
     ).to(tl.float32)
     w = (q.to(tl.float32) - zeros) * scales
+    x = tl.load(X + ks, ks < K, 0).to(tl.float32)
     if HAS_A:
         a = tl.load(A + ks, ks < K, 0).to(tl.float32)
-        w *= a[None, :]
-    w = w.to(tl.bfloat16).to(tl.float32)
-    x = tl.load(X + ks, ks < K, 0).to(tl.float32)
+        x *= a
+    else:
+        w = w.to(tl.bfloat16).to(tl.float32)
     partial = tl.sum(w * x[None, :], axis=1)
     tl.store(P + split * N + ns, partial, ns < N)
 
@@ -105,11 +106,14 @@ def _tiled_matmul(
             Z + ns[:, None] * (K // G) + groups[None, :], (ns[:, None] < N) & (ks[None, :] < K), 0
         ).to(tl.float32)
         w = (q.to(tl.float32) - zeros) * scales
+        x = tl.load(X + ms[:, None] * K + ks[None, :], (ms[:, None] < M) & (ks[None, :] < K), 0)
         if HAS_A:
             a = tl.load(A + ks, ks < K, 0).to(tl.float32)
-            w *= a[None, :]
-        x = tl.load(X + ms[:, None] * K + ks[None, :], (ms[:, None] < M) & (ks[None, :] < K), 0)
-        acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)))
+            x = x.to(tl.float32) * a[None, :]
+            # BF16 would round the scaled activations before accumulation.
+            acc += tl.dot(x, tl.trans(w), input_precision="tf32x3")
+        else:
+            acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)))
     tl.store(Y + ms[:, None] * N + ns[None, :], acc, (ms[:, None] < M) & (ns[None, :] < N))
 
 
@@ -121,11 +125,11 @@ def int4_matmul(x: Tensor, weight: PackedInt4) -> Tensor:
     if x.shape[1] != k or x.device != weight.packed.device:
         raise ValueError("input and packed weight dimensions and devices must match")
     m = x.shape[0]
-    if m < 1 or m > 512:
-        raise ValueError("int4_matmul supports between 1 and 512 rows")
+    if m < 1:
+        raise ValueError("int4_matmul requires at least one row")
     x = x.contiguous()
     out = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
-    scale = weight.search_scale if weight.search_scale is not None else weight.scales
+    scale = weight.activation_scale if weight.activation_scale is not None else weight.scales
     if m == 1:
         block_k = 256
         splits = triton.cdiv(k, block_k)
@@ -140,7 +144,7 @@ def int4_matmul(x: Tensor, weight: PackedInt4) -> Tensor:
             n,
             k,
             weight.group_size,
-            weight.search_scale is not None,
+            weight.activation_scale is not None,
             splits,
             16,
             block_k,
@@ -160,7 +164,7 @@ def int4_matmul(x: Tensor, weight: PackedInt4) -> Tensor:
             n,
             k,
             weight.group_size,
-            weight.search_scale is not None,
+            weight.activation_scale is not None,
             16,
             32,
             64,

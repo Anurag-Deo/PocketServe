@@ -37,3 +37,17 @@ def test_store_ignores_padding_slots() -> None:
     torch.testing.assert_close(pool[1, 1, 0, 0], v[0])
     assert torch.count_nonzero(pool[1, 0, 0, 1:]).item() == 0
     assert torch.count_nonzero(pool[1, 1, 0, 1:]).item() == 0
+
+
+def test_store_strided_slot_mapping_ignores_padding() -> None:
+    """A noncontiguous slot mapping never writes a padding token to slot zero."""
+    from nano_infer.kernels.kv_cache_triton import store_paged
+
+    pool = torch.zeros((1, 2, 1, 16, 1, 8), device="cuda")
+    keys = torch.ones((2, 1, 8), device="cuda")
+    values = keys * 2
+    slots = torch.tensor([2, 0, -1, 1], device="cuda")[::2]
+    store_paged(pool, 0, keys, values, slots)
+    torch.testing.assert_close(pool[0, :, 0, 0], torch.zeros_like(pool[0, :, 0, 0]))
+    torch.testing.assert_close(pool[0, 0, 0, 2], keys[0])
+    torch.testing.assert_close(pool[0, 1, 0, 2], values[0])

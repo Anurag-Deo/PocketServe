@@ -1,5 +1,7 @@
 """Paged KV cache backed by Triton storage and attention kernels."""
 
+import weakref
+
 import torch
 from torch import Tensor
 
@@ -26,6 +28,7 @@ class PagedKVCache:
             raise ValueError(f"unsupported paged KV dtype: {dtype}")
         if num_blocks < 1 or block_size < 1:
             raise ValueError("num_blocks and block_size must be positive")
+        self._decode_modes: dict[int, tuple[weakref.ReferenceType[AttentionPlan], bool]] = {}
         self.pool = torch.zeros(
             (config.num_layers, 2, num_blocks, block_size, config.num_kv_heads, config.head_dim),
             device=device,
@@ -58,7 +61,16 @@ class PagedKVCache:
         key_cache, value_cache = self.pool[layer, 0], self.pool[layer, 1]
         is_decode = plan.is_decode
         if is_decode is None:
-            is_decode = bool(torch.all(plan.tok_lens == 1))
+            key = id(plan)
+            cached = self._decode_modes.get(key)
+            if cached is None:
+                is_decode = bool(torch.all(plan.tok_lens == 1))
+                self._decode_modes[key] = (
+                    weakref.ref(plan, lambda _: self._decode_modes.pop(key, None)),
+                    is_decode,
+                )
+            else:
+                is_decode = cached[1]
         if is_decode:
             return paged_decode_attention(
                 q, key_cache, value_cache, plan.block_tables, plan.past_lens + plan.tok_lens

@@ -39,13 +39,50 @@ def test_awq_scale_reduces_error() -> None:
     plain_error = (
         (activations @ (unpack_int4(pack_int4(weight, 128)).float() - weight).T).square().mean()
     )
-    aware_error = (
-        (activations @ (unpack_int4(pack_int4(weight, 128, scale)).float() - weight).T)
-        .square()
-        .mean()
-    )
+    packed = pack_int4(weight, 128, scale)
+    assert packed.activation_scale is not None
+    reconstructed = unpack_int4(packed).float()
+    aware_error = (activations @ (reconstructed - weight).T).square().mean()
     assert scale.shape == (128,)
     assert aware_error < plain_error
+    naive_product_error = activations @ unpack_int4(packed).float().T - activations @ weight.T
+    assert naive_product_error.square().mean() < plain_error
+
+
+def test_calibrated_weight_unpack_applies_activation_factors() -> None:
+    """Unpacking applies channel factors while the packed matrix retains its format."""
+    torch.manual_seed(19)
+    weight = torch.randn(4, 128)
+    factors = torch.linspace(0.5, 2.0, 128)
+    packed = pack_int4(weight, 128, factors)
+    assert packed.activation_scale is not None
+    raw = unpack_int4(PackedInt4(packed.packed, packed.scales, packed.zero_points, 128)).float()
+    decoded = unpack_int4(packed).float()
+    words = packed.packed.to(torch.int64)
+    shifts = torch.arange(8) * 4
+    nibbles = ((words.unsqueeze(-1) >> shifts) & 15).reshape(4, 128)
+    expected = (nibbles - packed.zero_points.float()) * packed.scales.float()
+    torch.testing.assert_close(raw, expected.to(torch.bfloat16).float())
+    torch.testing.assert_close(decoded, (expected * factors).to(torch.bfloat16).float())
+    assert (decoded - weight).square().mean() < (raw - weight).square().mean()
+    assert pack_int4(weight, 128).activation_scale is None
+
+
+def test_awq_search_uses_requested_group_size() -> None:
+    """Searching with 64-channel groups minimizes the actual group-64 output error."""
+    generator = torch.Generator().manual_seed(23)
+    weight = torch.randn(16, 128, generator=generator)
+    activations = torch.randn(24, 128, generator=generator) * torch.linspace(0.1, 4, 128)
+
+    def error(scale: torch.Tensor) -> torch.Tensor:
+        packed = pack_int4(weight, 64, scale)
+        assert packed.activation_scale is not None
+        reconstructed = unpack_int4(packed).float()
+        return (activations @ (reconstructed - weight).T).square().mean()
+
+    scale64 = awq_search_scale(weight, activations, group_size=64)
+    scale128 = awq_search_scale(weight, activations, group_size=128)
+    assert error(scale64) <= error(scale128) + 1e-6
 
 
 def test_decode_formula() -> None:

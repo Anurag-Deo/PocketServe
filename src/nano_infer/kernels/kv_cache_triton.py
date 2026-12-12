@@ -22,13 +22,14 @@ def _store_kernel(
     VS0: tl.constexpr,
     VS1: tl.constexpr,
     VS2: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
     LAYER_SIZE: tl.constexpr,
     PLANE_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0)
     offsets = tl.arange(0, BLOCK)
-    slot = tl.load(slots + token)
+    slot = tl.load(slots + token * SLOT_STRIDE)
     key = tl.load(
         keys + token * KS0 + (offsets // D) * KS1 + (offsets % D) * KS2, offsets < WIDTH, 0
     )
@@ -71,6 +72,7 @@ def store_paged(kv_pool: Tensor, layer: int, k: Tensor, v: Tensor, slot_mapping:
         v.stride(0),
         v.stride(1),
         v.stride(2),
+        slot_mapping.stride(0),
         layer * 2 * plane_size,
         plane_size,
         triton.next_power_of_2(width),

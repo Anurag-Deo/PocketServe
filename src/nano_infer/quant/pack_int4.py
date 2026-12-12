@@ -11,13 +11,17 @@ VALUES_PER_WORD = 8
 
 @dataclass(frozen=True)
 class PackedInt4:
-    """Packed [n, k] INT4 weights and per-group quantization parameters."""
+    """Groupwise INT4 matrix with optional per-input-channel activation factors.
+
+    Nibbles decode as (value - zero_point) * scale. The activation factors
+    can be applied either to activations or to decoded matrix columns.
+    """
 
     packed: Tensor
     scales: Tensor
     zero_points: Tensor
     group_size: int
-    search_scale: Tensor | None = None
+    activation_scale: Tensor | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -65,7 +69,7 @@ def pack_int4(weight: Tensor, group_size: int, search_scale: Tensor | None = Non
 
 
 def unpack_int4(weight: PackedInt4) -> Tensor:
-    """Reconstruct the BF16 matrix, including any calibration scaling."""
+    """Decode the effective BF16 matrix, including any activation factors."""
     n, k = weight.shape
     shifts = (
         torch.arange(VALUES_PER_WORD, device=weight.packed.device, dtype=torch.int32)
@@ -76,12 +80,12 @@ def unpack_int4(weight: PackedInt4) -> Tensor:
     result = (nibbles.float() - weight.zero_points[:, groups].float()) * weight.scales[
         :, groups
     ].float()
-    if weight.search_scale is not None:
-        result = result * weight.search_scale
+    if weight.activation_scale is not None:
+        result = result * weight.activation_scale
     return result.to(torch.bfloat16)
 
 
-def awq_search_scale(weight: Tensor, activations: Tensor) -> Tensor:
+def awq_search_scale(weight: Tensor, activations: Tensor, group_size: int = 128) -> Tensor:
     """Choose per-channel scales minimizing calibration output error."""
     if weight.ndim != 2 or activations.ndim != 2 or weight.shape[1] != activations.shape[1]:
         raise ValueError("weight and activations must be matrices with matching input dimensions")
@@ -90,7 +94,6 @@ def awq_search_scale(weight: Tensor, activations: Tensor) -> Tensor:
     k = weight.shape[1]
     if k == 0 or k % VALUES_PER_WORD:
         raise ValueError("input dimension must be a positive multiple of eight")
-    group_size = 128 if k % 128 == 0 else 64 if k % 64 == 0 else k
     x = activations.float()
     original = weight.float()
     importance = x.abs().mean(dim=0).clamp(min=1e-6)
