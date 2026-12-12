@@ -113,7 +113,8 @@ def load_tokenizer(model_dir: Path) -> Tokenizer      # tokenizers.Tokenizer.fro
 **C2 `src/nano_infer/weights.py`**
 
 ```python
-def load_weights(model_dir: Path, device: torch.device) -> dict[str, Tensor]
+def load_weights(model_dir: Path, device: torch.device, fuse_projections: bool = True) -> dict[str, Tensor]
+    # fuse_projections=False keeps q_proj, k_proj, v_proj, gate_proj, up_proj under their checkpoint names
 ```
 
 Keys follow the checkpoint names, with two fusions: `model.layers.{i}.self_attn.qkv_proj.weight` is `[(num_query_heads + 2 * num_kv_heads) * head_dim, hidden_size]`, query rows first, then key rows, then value rows; `model.layers.{i}.mlp.gate_up_proj.weight` is `[2 * intermediate_size, hidden_size]`, gate rows first. `lm_head.weight` is always present (the embedding tensor when tied). All tensors are BF16 on `device`.
@@ -163,6 +164,7 @@ class ModelOptions:
     quant: QuantMode = "bf16"
     int4_group_size: int = 128
     attn_backend: AttnBackend = "sdpa"
+    fuse_projections: bool = True
     @classmethod
     def from_engine(cls, config: EngineConfig) -> ModelOptions
 
@@ -203,11 +205,12 @@ class PackedInt4:
     """A [n, k] matrix as 4-bit values: packed int32 [n, k // 8] (value i of a word in bits 4*i..4*i+3),
     per-group FP16 scales and zero-points [n, k // group_size]. A value decodes to (nibble - zero_point) * scale."""
     packed: Tensor; scales: Tensor; zero_points: Tensor; group_size: int
+    activation_scale: Tensor | None = None   # AWQ: one factor per input channel; the matmul scales activations by it (default None)
     @property
     def shape(self) -> tuple[int, int]
 def pack_int4(weight: Tensor, group_size: int, search_scale: Tensor | None = None) -> PackedInt4   # search_scale None = round-to-nearest
 def unpack_int4(weight: PackedInt4) -> Tensor                                                     # [n, k] BF16
-def awq_search_scale(weight: Tensor, activations: Tensor) -> Tensor                              # [k], from calibration activations [rows, k]
+def awq_search_scale(weight: Tensor, activations: Tensor, group_size: int = 128) -> Tensor    # [k]; ranks candidates with the group size used for packing
 ```
 
 **C6 `src/nano_infer/serving/block_manager.py` (Task 7), pure Python**
@@ -225,6 +228,7 @@ class BlockManager:
     def append_tokens(self, seq_id: int, token_ids: Sequence[int], cacheable: bool = True) -> list[int]
     # new block table; raises OutOfBlocksError; cacheable=False (draft tokens awaiting verification): full blocks are not hashed, so never shared
 def commit(self, seq_id: int, num_tokens: int) -> None        # hash every full block below num_tokens that is not hashed yet
+def mark_computed(self, seq_id: int, num_tokens: int) -> None   # after the forward pass: KV of the first num_tokens exists; only then may others reuse the blocks
 def truncate(self, seq_id: int, new_len: int) -> list[int]    # drop tokens past new_len; returns new block table
     # into a block shared with another sequence: ValueError; into a block hashed only by this sequence: remove its hash
     def free(self, seq_id: int) -> None
@@ -264,7 +268,7 @@ def check_lossy(ppl: float, kl: float, oracle_ppl: float) -> GateReport         
 ```python
 LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
 @contextmanager
-def gpu_lock() -> Iterator[None]
+def gpu_lock(lock_path: Path = LOCK_PATH) -> Iterator[None]
 @dataclass(frozen=True)
 class GpuSample: clock_mhz: int; power_w: float; temp_c: int; used_memory_mib: int
 def sample_gpu() -> GpuSample
@@ -274,6 +278,7 @@ class ResultLine:   # every key of spec 8.3 is a field; optional ones default to
     run_id: str; timestamp: str; gpu_name: str; driver_version: str; torch_version: str; triton_version: str
     sdpa_backend: str | None = None; prompt_len: int | None = None; gen_len: int | None = None
     batch_size: int | None = None; num_requests: int | None = None; ttft_ms: float | None = None
+    e2e_p99_ms: float | None = None    # 99th percentile of per-request latency, first token to last token
     tpot_p50_ms: float | None = None; tpot_p99_ms: float | None = None; itl_p99_ms: float | None = None
     decode_tok_s: float | None = None; total_tok_s: float | None = None; mbu_pct: float | None = None
     peak_vram_mb: float | None = None; wasted_kv_pct: float | None = None
@@ -294,6 +299,7 @@ def load_hardware(results_dir: Path) -> Hardware                # results/hardwa
 @dataclass(frozen=True)
 class Hardware: gpu_name: str; copy_bandwidth_gbs: float; bf16_tflops: float; fp8_tflops: float | None
                 scaled_mm_supported: bool; sdpa_backends: list[str]; sdpa_default_kernel: str; triton_version: str
+                sdpa_decode_kernel: str     # kernel of the one-token decode; sdpa_default_kernel describes the causal prefill
                 bf16_weight_bytes: int; int4_weight_bytes: int            # weight bytes read per decode token, for Qwen3-1.7B
                 roofline_bf16_tok_s: float; roofline_int4_tok_s: float    # copy bandwidth divided by each
 class StepTimer:   # per-step GPU time (CUDA events) and host scheduler time
@@ -448,7 +454,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 - [ ] **Step 1:** Failing tests. `test_runtime.py`: `test_result_line_omits_empty_fields`; `test_write_result_appends_to_track_file` (A goes to `track_a.jsonl`, B to `track_b.jsonl`); `test_gpu_lock_is_exclusive` (a second `gpu_lock()` in a subprocess waits for the first; use `multiprocessing` with a 1-second hold); `test_sample_gpu_reads_clock_power_temperature`. `test_workloads.py`: `test_track_a_prompt_has_requested_length` (128, 1024, 4096); `test_workloads_are_reproducible` (two calls with the same seed give equal token lists); `test_variable_mix_lengths_are_within_bounds` (32 requests; prompts 64 to 1024; outputs 32 to 512); `test_shared_prefix_mix_shares_prefix` (32 requests; first 1500 tokens identical; token 1500 differs between requests); `test_interruption_arrives_at_step_80`.
 - [ ] **Step 2:** Run `uv run pytest tests/test_runtime.py tests/benchmarks -q`; expected: FAIL.
 - [ ] **Step 3:** Implement C8. `StepTimer.measure` runs the host function, records its time, then the GPU function between two CUDA events. `throttled` is true when the clock fell by more than 10 % during a run.
-- [ ] **Step 4:** Implement workloads: spans of real text from ShareGPT (`anon8231489123/ShareGPT_Vicuna_unfiltered`, downloaded once into `data/` with its revision recorded in `data/manifest.json`), drawn by a seeded `random.Random`. If the repository cannot be downloaded, stop and report; do not substitute other text.
+- [ ] **Step 4:** Implement workloads. Serving workloads: spans of real text from ShareGPT (`anon8231489123/ShareGPT_Vicuna_unfiltered`), downloaded into `data/` at the revision pinned as `SHAREGPT_REVISION` in the code, drawn by a seeded `random.Random`. Track A: prefixes of the committed `benchmarks/prompts/track_a_prompts.json` (token-ID spans of 128, 1,024, 4,096 and 8,192 tokens). If the repository cannot be downloaded, stop and report; do not substitute other text.
 - [ ] **Step 5:** Run the tests; expected: PASS.
 - [ ] **Step 6:** Run `uv run python benchmarks/hardware_roofline.py` under the lock; expected: `results/hardware.json` with copy bandwidth, BF16 TFLOP/s, the `torch._scaled_mm` result on this GPU, the SDPA backends that run and the default kernel's name.
 - [ ] **Step 7:** `./check.sh` green. Integrator commits Task 8's files and `results/hardware.json`.

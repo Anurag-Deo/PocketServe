@@ -77,11 +77,11 @@ The owner chose the runtime environment; the build order is the designer's call.
 ~/PocketServe
 ├── pyproject.toml                  # uv project: torch (CUDA), triton, safetensors, tokenizers, pynvml, matplotlib; dev: pytest, ruff
 ├── .gitattributes, .gitignore      # results/*.jsonl are committed; data/, caches and weights are not
-├── configs/
-│   ├── ablations_track_a.yaml      # Stages A0 to A7 and A12
-│   └── ablations_track_b.yaml      # Stages B8 to B11b
 ├── src/nano_infer/
 │   ├── config.py                   # ModelConfig, EngineConfig
+│   ├── configs/                    # The stage tables, shipped inside the package
+│   │   ├── ablations_track_a.yaml  # Stages A0 to A7, A12
+│   │   └── ablations_track_b.yaml  # Stages B8 to B11b
 │   ├── weights.py                  # safetensors loader, fused projections
 │   ├── runtime.py                  # GPU lock, NVML telemetry, CUDA event timing, result writer
 │   ├── model/
@@ -159,8 +159,8 @@ Stage configurations (designer's call). Each stage has one cumulative configurat
 - Model shape comes from the model's `config.json`, never from assumptions. In particular `head_dim`, `tie_word_embeddings`, and whether query and key norms exist are read from the file, because they differ between the 1.7B and 0.6B models.
 - At load time, `q_proj`, `k_proj`, `v_proj` are concatenated into one `qkv_proj` matrix and `gate_proj`, `up_proj` into one `gate_up_proj` matrix. Unfused loading stays available as a flag so the micro-ablation (fused vs unfused) can be measured.
 - The model exposes one entry point used by every stage:
-  `forward(input_ids, positions, attention_metadata, kv_cache) -> logits`
-  where `input_ids` has shape `[1, T]` (tokens of all sequences packed) or `[B, 1]` (a pure decode step), and `attention_metadata` tells the attention layer which backend and which sequence layout to use.
+  `forward(input_ids, positions, plan, kv_cache) -> logits`
+  where `input_ids` and `positions` are flat tensors of shape `[T]` (the tokens of all sequences in the step, packed; a pure decode step of `B` sequences has `T = B`), `plan` tells the attention layer which backend and which sequence layout to use and which positions' logits to return.
 - Linear layers have three interchangeable implementations behind one interface: BF16 `torch.matmul`, naive INT4 (unpack into a BF16 tensor, then `torch.matmul`), and Triton INT4 (unpack inside the kernel).
 - Attention backends behind one interface: `eager`, `sdpa` (`torch.nn.functional.scaled_dot_product_attention`), and Triton paged decode.
 
