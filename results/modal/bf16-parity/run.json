@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "capability": [
+    12,
+    0
+  ],
+  "memory_bytes": 102038896640,
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "torch": "2.15.0+cu132",
+  "revision": "8c32fc0dedb90750bc81a5306807b14dbd2f4484",
+  "stage": "BMAX",
+  "mode": "full",
+  "quant": "bf16",
+  "kv_dtype": "bf16",
+  "max_num_batched_tokens": 16384,
+  "kv_pool_fraction": 0.8,
+  "workload": "64-request variable mix, concurrency 1/4/8/16/32/64, cumulative only",
+  "oracle_sha256": "906531d8cca6af1ee8d064eb412f006af9e1f899f87d84ec5da243dc4ce1ddfd"
+}
