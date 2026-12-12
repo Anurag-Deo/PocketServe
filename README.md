@@ -104,6 +104,8 @@ Generated from the recorded runs:
 - [Track A data](results/track_a.jsonl), [Track B data](results/track_b.jsonl) — raw measurements and configurations
 - [vLLM reference data](results/reference/) — per-request BF16 timings, including observed concurrency
 
+A2 measures PyTorch SDPA, not FlashAttention: PyTorch reported that `FLASH_ATTENTION` was unavailable for the per-row mask in these runs. Treat `peak_vram_mb` as PyTorch peak CUDA allocator bytes converted to MiB, not physical VRAM residency. A4 exceeded the laptop's 8 GB physical capacity on that metric and slowed down; it is not evidence that the graph configuration fits in 8 GB.
+
 The reference sweep submits the same 64 variable-length requests at caps of 1, 4, 8, 16, 32, and 64. Plot observed active requests, not the configured cap: a cap of 64 does not imply 64 simultaneous requests fit in the KV pool. Latency includes queueing. vLLM serving runs start their latency clock before submission; PocketServe starts it after enqueue. vLLM may start processing requests while submission is still in progress, so the boundary difference cannot safely be removed by subtracting submission time. The archived vLLM A12 domain latencies are serial service latencies, not comparable to PocketServe's burst latency.
 
 ## Correctness gates
@@ -111,6 +113,7 @@ The reference sweep submits the same 64 variable-length requests at caps of 1, 4
 A stage is not measured until its output is checked:
 
 - **Lossless stages** (KV caching, SDPA, compile, graphs, fusions, serving, speculation) generate 64 greedy tokens on eight fixed prompts and compare them with Hugging Face `transformers`. Divergence is allowed only where the reference's top-two logit margin is smaller than the measured logit noise on the matching prefix; such cases are recorded as near ties with both numbers. BF16 arithmetic reorders enough between two correct implementations that exact ties do occur, and the gate reports them rather than hiding them.
+- A BF16 near-tie pass is not 100% oracle token equivalence. The timed workload's token agreement and the eight-prompt Hugging Face oracle agreement are reported separately.
 - **Lossy stages** (INT4, FP8, 8-bit KV) report WikiText-2 perplexity, mean KL divergence over the oracle prompts, and token agreement. The full run uses the stored Hugging Face perplexity on the full test stream; quick checks use a BF16 engine on the same subset. The gate requires perplexity below twice the reference and mean KL below 1.0.
 - Each PocketServe run records its configuration, GPU clocks, power, temperature and whether the clock dropped by more than 10% while it ran.
 
