@@ -22,12 +22,12 @@ def _export(stage: str) -> None:
     directory = Path("workloads")
     directory.mkdir(parents=True, exist_ok=True)
 
-    def save(name: str, requests: list[WorkloadRequest], temperature: float) -> None:
+    def save(name: str, requests: list[WorkloadRequest], temperature: float, kind: str) -> None:
         path = directory / f"{name}.json"
         workload = [
             {
                 "stage": stage.upper(),
-                **({"workload_kind": "variable"} if stage == "bmax" else {}),
+                "workload_kind": kind,
                 "prompt_ids": request.prompt_token_ids,
                 "max_new_tokens": request.max_new_tokens,
                 "temperature": temperature,
@@ -38,16 +38,16 @@ def _export(stage: str) -> None:
         print(f"{path}: {len(workload)} requests")
 
     if stage == "a6":
-        save("a6", [WorkloadRequest(track_a_prompt(1024), 256)], 0.0)
+        save("a6", [WorkloadRequest(track_a_prompt(1024), 256)], 0.0, "track_a")
         return
     tokenizer = load_tokenizer(resolve_model_dir("Qwen/Qwen3-1.7B"))
     if stage == "a12":
         for domain in ("code", "qa", "creative"):
             requests = speculative_domain(tokenizer, domain)
-            save(f"a12-{domain}", requests, 0.0)
-            save(f"a12-{domain}-temp1", requests, 1.0)
+            save(f"a12-{domain}", requests, 0.0, f"a12-{domain}")
+            save(f"a12-{domain}-temp1", requests, 1.0, f"a12-{domain}")
     else:
-        save("bmax", variable_mix(tokenizer, num_requests=64), 0.0)
+        save("bmax", variable_mix(tokenizer, num_requests=64), 0.0, "variable")
 
 
 def _load_run(path: Path) -> dict[str, Any]:
@@ -174,15 +174,17 @@ def _convert(
         )
     elif legacy:
         timing_note = (
-            " Historical burst arrival is before submission; "
-            "submission overhead is included in latency."
+            " Historical burst arrival is before submission; submission overhead is included "
+            "in latency, unlike PocketServe's arrival after enqueue."
         )
     elif arrival_policy == "burst_after_submission":
         timing_note = (
             " Burst arrival is after submission; throughput wall time includes submission overhead."
         )
     else:
-        timing_note = " Burst arrival is before submission."
+        timing_note = (
+            " Burst arrival is before submission; PocketServe starts latency after enqueue."
+        )
 
     return ResultLine(
         stage_id="REF-vllm",

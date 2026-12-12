@@ -82,7 +82,8 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
 
 
 def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """External IDs, common arrival, step timestamps and observed peak survive interleaving."""
+    """Submission time counts even when the engine can run while requests are being added."""
+    clock = 10.0
 
     class Engine:
         def __init__(self) -> None:
@@ -90,6 +91,8 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
             self.count = 0
 
         def add_request(self, request_id: str, *_args: object) -> str:
+            nonlocal clock
+            clock += 0.25
             self.ids.append(request_id)
             return request_id + "-internal"
 
@@ -97,6 +100,8 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
             return self.count < 3
 
         def step(self) -> list[object]:
+            nonlocal clock
+            clock += 1.0
             assert len(self.ids) == 2 and len(set(self.ids)) == 2
             self.count += 1
             first, second = self.ids
@@ -142,8 +147,7 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
     }
     monkeypatch.setattr(external_vllm.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(external_vllm, "_driver_version", lambda: "driver")
-    stamps = iter([10.0, 10.5, 11.0, 12.0, 13.0, 14.0])
-    monkeypatch.setattr(external_vllm.time, "perf_counter", lambda: next(stamps))
+    monkeypatch.setattr(external_vllm.time, "perf_counter", lambda: clock)
     args = Namespace(
         model="m",
         enforce_eager=False,
@@ -160,17 +164,18 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
         ],
     )
     first, second = result["per_request"]
-    assert first["arrival_time_s"] == second["arrival_time_s"] == 10.5
-    assert first["token_times_s"] == [11.0, 12.0]
-    assert second["token_times_s"] == [11.0, 12.0, 13.0]
-    assert first["wall_time_s"] == 1.5 and second["wall_time_s"] == 2.5
-    assert first["ttft_ms"] == second["ttft_ms"] == 500.0
-    assert result["arrival_policy"] == "burst_after_submission"
+    assert first["arrival_time_s"] == second["arrival_time_s"] == 10.0
+    assert first["token_times_s"] == [11.5, 12.5]
+    assert second["token_times_s"] == [11.5, 12.5, 13.5]
+    assert first["wall_time_s"] == 2.5 and second["wall_time_s"] == 3.5
+    assert first["ttft_ms"] == second["ttft_ms"] == 1500.0
+    assert result["arrival_policy"] == "burst_before_submission"
+    assert "PocketServe" in result["notes"] and "after enqueue" in result["notes"]
     assert first["per_token_times_ms"] == [1000.0]
     assert second["per_token_times_ms"] == [1000.0, 1000.0]
     assert result["max_concurrent_requests"] == 2
-    assert result["output_tok_s"] == 1.25
-    assert result["total_tok_s"] == 2.0
+    assert result["output_tok_s"] == pytest.approx(5 / 3.5)
+    assert result["total_tok_s"] == pytest.approx(8 / 3.5)
 
 
 def test_streaming_cli_does_not_require_per_sequence(

@@ -174,6 +174,11 @@ def test_track_b_streaming_uses_completion_and_observed_concurrency() -> None:
     assert row["max_concurrent_requests"] == 2
     assert row["e2e_p99_ms"] == 2995.0
     assert row["first_to_last_p99_ms"] == 990.0
+    data["arrival_policy"] = "burst_before_submission"
+    explicit = _convert(data, "B", "BMAX", 4, "bmax-repeat-1").to_dict()
+    assert "PocketServe" in str(explicit["notes"])
+    assert "after enqueue" in str(explicit["notes"])
+    del data["arrival_policy"]
     data["wall_time_s"] = 5.0
     data["total_generated_tokens"] = 4
     other = _convert(data, "B", "BMAX", 4, "bmax-repeat-1").to_dict()
@@ -190,11 +195,34 @@ def test_export_a6_uses_the_stage_prompt(tmp_path: Path, monkeypatch: pytest.Mon
     assert workload == [
         {
             "stage": "A6",
+            "workload_kind": "track_a",
             "prompt_ids": track_a_prompt(1024),
             "max_new_tokens": 256,
             "temperature": 0.0,
         }
     ]
+
+
+def test_export_a12_declares_domain_kind_for_both_temperatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks import compare_external, external_vllm
+    from benchmarks.workloads import WorkloadRequest
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(compare_external, "resolve_model_dir", lambda _: tmp_path)
+    monkeypatch.setattr(compare_external, "load_tokenizer", lambda _: None)
+    monkeypatch.setattr(
+        compare_external, "speculative_domain", lambda *_args: [WorkloadRequest([1], 2)]
+    )
+    main(["--export", "a12"])
+    for domain in ("code", "qa", "creative"):
+        first, kind = external_vllm._load_workload(tmp_path / "workloads" / f"a12-{domain}.json")
+        second, other_kind = external_vllm._load_workload(
+            tmp_path / "workloads" / f"a12-{domain}-temp1.json"
+        )
+        assert kind == other_kind == f"a12-{domain}"
+        assert external_vllm._workload_sha256(first) != external_vllm._workload_sha256(second)
 
 
 def test_export_bmax_declares_variable_kind(

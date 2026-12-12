@@ -207,10 +207,9 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             token_times_by_id[request_id] = []
             # add_request returns an internal ID, but RequestOutput uses the external ID.
             engine.add_request(request_id, prompt, sampling)
-        arrival = time.perf_counter()
         while engine.has_unfinished_requests():
             outputs = engine.step()
-            stamp = time.perf_counter() - arrival
+            stamp = time.perf_counter() - start
             for output in outputs:
                 request_id = output.request_id
                 token_times = token_times_by_id[request_id]
@@ -223,7 +222,7 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             raise RuntimeError("vLLM did not produce a final output for every streaming request")
         for request_id, index in indices.items():
             output, completion = completed[request_id]
-            record(output, requests[index], completion, token_times_by_id[request_id], arrival)
+            record(output, requests[index], completion, token_times_by_id[request_id], start)
     else:
         outputs = llm.generate(prompts, params, use_tqdm=False)
         batch_elapsed = time.perf_counter() - start
@@ -245,13 +244,7 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
         "max_model_len": options["max_model_len"],
         "concurrency": args.concurrency,
         "per_sequence": args.per_sequence,
-        "arrival_policy": (
-            "serial_service"
-            if args.per_sequence
-            else "burst_after_submission"
-            if args.streaming
-            else "burst_before_submission"
-        ),
+        "arrival_policy": "serial_service" if args.per_sequence else "burst_before_submission",
         "workload_sha256": _workload_sha256(requests),
         "ignore_eos": True,
         "num_requests": len(requests),
@@ -264,6 +257,11 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
             "Output throughput includes prefill and generate-call overhead. "
             "A warmup of up to 10 tokens precedes measurement and its prefix cache is cleared; "
             "EOS is ignored to match the ablation runner. "
+            + (
+                "Serial requests use service arrivals. "
+                if args.per_sequence
+                else "Burst arrival precedes submission; PocketServe starts latency after enqueue. "
+            )
             + (
                 "Streaming uses monotonic arrival and token timestamps at the engine step "
                 "boundary; tokens emitted in one step share a timestamp. "
