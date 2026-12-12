@@ -24,6 +24,8 @@ def model(serialise_gpu_tests: None) -> Iterator[Qwen3Model]:
     config = ModelConfig.from_pretrained(directory)
     model = Qwen3Model(config, load_weights(directory, torch.device("cuda")))
     yield model
+    # Pytest retains the yielded model until the fixture finalizer returns.
+    model.to("meta")
     del model
     torch.cuda.empty_cache()
 

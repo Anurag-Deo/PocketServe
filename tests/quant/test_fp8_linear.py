@@ -33,6 +33,9 @@ def models() -> Iterator[tuple[Qwen3Model, Qwen3Model]]:
         del weights
     yield reference, quantized
     with gpu_lock():
+        # Pytest retains the yielded tuple until the fixture finalizer returns.
+        reference.to("meta")
+        quantized.to("meta")
         del reference, quantized
         torch.cuda.empty_cache()
 

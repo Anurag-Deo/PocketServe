@@ -82,8 +82,21 @@ def make_engine(
     monkeypatch.setattr("nano_infer.serving.engine.ModelConfig.from_pretrained", lambda _: config)
     monkeypatch.setattr("nano_infer.serving.engine.load_weights", lambda *args, **kwargs: saved)
     return lambda cfg, eos=frozenset(), calibration_prompts=None: LLMEngine(
-        cfg, eos, torch.device("cuda"), calibration_prompts=calibration_prompts
+        cfg, eos, torch.device("cuda"), calibration_prompts=calibration_prompts, num_blocks=512
     )
+
+
+def test_small_engine_uses_explicit_capacity_when_free_memory_is_zero(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Random-model scheduling tests do not size their pools from free VRAM."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_args: (0, 0))
+    config = EngineConfig(kv_cache="paged", attn_backend="triton", max_batch_size=1, max_seq_len=16)
+    engine = make_engine(config, frozenset())
+    result = engine.generate([[1, 2]], SamplingParams(max_new_tokens=2))
+    assert result.kv.num_blocks == 512
+    assert len(result.generations[0].token_ids) == 2
 
 
 def test_generate_matches_single_sequence_runs(

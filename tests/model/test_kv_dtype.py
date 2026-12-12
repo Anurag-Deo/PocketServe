@@ -155,6 +155,8 @@ def checkpoint() -> Iterator[Qwen3Model]:
         ).eval()
     yield model
     with gpu_lock():
+        # Pytest retains the yielded model until the fixture finalizer returns.
+        model.to("meta")
         del model
         torch.cuda.empty_cache()
 

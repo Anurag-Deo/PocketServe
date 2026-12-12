@@ -204,7 +204,7 @@ def small_engine(monkeypatch: pytest.MonkeyPatch) -> LLMEngine:
         max_seq_len=1536,
         kv_pool_fraction=0.002,
     )
-    return LLMEngine(flags, frozenset(), device)
+    return LLMEngine(flags, frozenset(), device, num_blocks=128)
 
 
 @pytest.mark.gpu
@@ -316,7 +316,7 @@ def test_generation_concurrency_can_be_below_batch_capacity(small_engine: LLMEng
 @pytest.mark.parametrize("dtype", ["fp8", "int8"])
 def test_quantized_kv_cache_engine(small_engine: LLMEngine, dtype: Literal["fp8", "int8"]) -> None:
     flags = replace(small_engine.config, kv_dtype=dtype)
-    engine = LLMEngine(flags, frozenset(), small_engine.device)
+    engine = LLMEngine(flags, frozenset(), small_engine.device, num_blocks=128)
     assert isinstance(engine.cache, PagedKVCache)
     assert engine.cache.pool.dtype == {"fp8": torch.float8_e4m3fn, "int8": torch.int8}[dtype]
     dimensions = engine.model_config

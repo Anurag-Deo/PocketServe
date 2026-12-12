@@ -34,6 +34,9 @@ def checkpoint() -> Iterator[tuple[ModelConfig, dict[str, Tensor], Qwen3Model]]:
         model = Qwen3Model(config, weights)
     yield config, weights, model
     with gpu_lock():
+        # Pytest still holds the yielded tuple until this teardown returns.
+        model.to("meta")
+        weights.clear()
         del model, weights
         torch.cuda.empty_cache()
 

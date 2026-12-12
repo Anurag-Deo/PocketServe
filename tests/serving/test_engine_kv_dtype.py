@@ -43,7 +43,11 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> Callable[[EngineConfig], LLM
     monkeypatch.setattr("nano_infer.serving.engine.resolve_model_dir", lambda _: None)
     monkeypatch.setattr("nano_infer.serving.engine.ModelConfig.from_pretrained", lambda _: config)
     monkeypatch.setattr("nano_infer.serving.engine.load_weights", lambda *args, **kwargs: weights)
-    return lambda flags: LLMEngine(flags, frozenset(), torch.device("cuda"))
+
+    def build(flags: EngineConfig, *, num_blocks: int | None = 64) -> LLMEngine:
+        return LLMEngine(flags, frozenset(), torch.device("cuda"), num_blocks=num_blocks)
+
+    return build
 
 
 def _flags(dtype: Literal["bf16", "fp8", "int8"]) -> EngineConfig:
@@ -100,7 +104,7 @@ def test_engine_runs_with_int8_cache(make_engine: Callable[[EngineConfig], LLMEn
 
 
 def test_pool_bytes_follow_kv_dtype(
-    make_engine: Callable[[EngineConfig], LLMEngine], monkeypatch: pytest.MonkeyPatch
+    make_engine: Callable[..., LLMEngine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """For equal block counts, pool plus scale allocations reflect the selected dtype."""
     monkeypatch.setattr(
@@ -110,7 +114,7 @@ def test_pool_bytes_follow_kv_dtype(
     caches = []
     for dtype, fraction in (("bf16", 0.002), ("fp8", 0.0010625), ("int8", 0.0010625)):
         flags = replace(_flags(dtype), kv_pool_fraction=fraction)  # type: ignore[arg-type]
-        cache = make_engine(flags).cache
+        cache = make_engine(flags, num_blocks=None).cache
         assert isinstance(cache, PagedKVCache)
         caches.append(cache)
     bf16, fp8, int8 = caches
@@ -126,12 +130,12 @@ def test_pool_bytes_follow_kv_dtype(
 
 
 def test_pool_allocation_failure_reports_sizes(
-    make_engine: Callable[[EngineConfig], LLMEngine], monkeypatch: pytest.MonkeyPatch
+    make_engine: Callable[..., LLMEngine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed pool allocation identifies the free, requested, and block bytes."""
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_args: (1024, 1024))
     with pytest.raises(ValueError, match=r"free.*1024.*requested.*512.*block.*4096"):
-        make_engine(replace(_flags("bf16"), kv_pool_fraction=0.5))
+        make_engine(replace(_flags("bf16"), kv_pool_fraction=0.5), num_blocks=None)
 
 
 @pytest.mark.parametrize("stage", ["A7", "BMAX"])

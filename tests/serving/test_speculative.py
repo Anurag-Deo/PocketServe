@@ -86,8 +86,8 @@ def make_decoders(
         block_size=4,
     )
     return lambda graph=False: (
-        SpeculativeDecoder(replace(config, cuda_graph=graph), frozenset()),
-        LLMEngine(replace(config, spec_decode=False, cuda_graph=graph), frozenset()),
+        SpeculativeDecoder(replace(config, cuda_graph=graph), frozenset(), num_blocks=64),
+        LLMEngine(replace(config, spec_decode=False, cuda_graph=graph), frozenset(), num_blocks=64),
     )
 
 
