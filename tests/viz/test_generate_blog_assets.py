@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
+
 FIGURES = (
     "fig01_track_a_ladder",
     "fig02_profiler_traces",
@@ -245,7 +247,7 @@ def test_outcome_metadata_does_not_break_baseline_or_repeat_matching() -> None:
     assert _baseline(row, [baseline], "A6p") is not None
     fig = figure_speculation([baseline, row, repeat], "GPU")
     assert fig is not None
-    assert list(fig.axes[0].lines[0].get_ydata()) == [3.0]
+    assert np.asarray(fig.axes[0].lines[0].get_ydata()).tolist() == [3.0]
     plt.close(fig)
 
 
@@ -319,11 +321,14 @@ def test_concurrency_uses_observed_peak_and_separates_configurations() -> None:
     assert fig is not None
     lines = fig.axes[0].lines
     assert len(lines) == 2
-    assert sorted((list(line.get_xdata()), list(line.get_ydata())) for line in lines) == [
+    assert sorted(
+        (np.asarray(line.get_xdata()).tolist(), np.asarray(line.get_ydata()).tolist())
+        for line in lines
+    ) == [
         ([4.0], [15.0]),
         ([7.0], [30.0]),
     ]
-    assert any("batch 4" in line.get_label() for line in lines)
+    assert any("batch 4" in str(line.get_label()) for line in lines)
     plt.close(fig)
 
 
@@ -337,8 +342,8 @@ def test_timeline_uses_recorded_steps_and_arrival() -> None:
         "GPU",
     )
     assert fig is not None
-    assert list(fig.axes[0].lines[0].get_xdata()) == [79, 81]
-    assert list(fig.axes[0].lines[1].get_xdata()) == [80, 80]
+    assert np.asarray(fig.axes[0].lines[0].get_xdata()).tolist() == [79, 81]
+    assert np.asarray(fig.axes[0].lines[1].get_xdata()).tolist() == [80, 80]
     plt.close(fig)
 
 
@@ -395,12 +400,14 @@ def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
     lines = fig.axes[0].lines[:2]
     assert len(lines) == 2
     assert all(
-        list(line.get_xdata()) == [2.0, 4.0] and list(line.get_ydata()) == [3.0, 3.0]
+        np.asarray(line.get_xdata()).tolist() == [2.0, 4.0]
+        and np.asarray(line.get_ydata()).tolist() == [3.0, 3.0]
         for line in lines
     )
-    assert any("bf16" in line.get_label() and "0.0" in line.get_label() for line in lines)
+    assert any("bf16" in str(line.get_label()) and "0.0" in str(line.get_label()) for line in lines)
     assert any(
-        "int4_triton" in line.get_label() and "isolated" in line.get_label() for line in lines
+        "int4_triton" in str(line.get_label()) and "isolated" in str(line.get_label())
+        for line in lines
     )
     plt.close(fig)
 
