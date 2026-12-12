@@ -264,7 +264,7 @@ Prompts are spans of real text: token spans drawn from ShareGPT (downloaded once
 ### 8.6 Profiler and external comparison
 
 - `profile_step.py` exports a PyTorch Profiler Chrome trace and a per-kernel table for one decode step, for any stage. Used for A1 versus A4.
-- `compare_external.py` runs official vLLM from its own environment (`envs/vllm/`) on the same prompts. Because vLLM sizes its memory from total VRAM and 956 MiB is already in use, its memory fraction is set so that its pool plus the desktop's usage stays under the total; the value is recorded in the result line. `llama.cpp` is built from source with CUDA in WSL and run with the same weights and prompts; its version is recorded.
+- `compare_external.py` runs official vLLM from its own environment (`envs/vllm/`) on the same prompts. Because vLLM sizes its memory from total VRAM and some is already in use by the desktop, its memory fraction is set so that its pool plus the desktop's usage stays under the total; the value is recorded in the result line. Owner's decision: vLLM is the only external reference; llama.cpp is out of scope.
 
 ## 9. Stage matrix
 
@@ -286,7 +286,7 @@ Prompts are spans of real text: token spans drawn from ShareGPT (downloaded once
 | B10 | B | Continuous batching + bucketed CUDA Graphs | Aggregate tokens/s, median and 99th percentile end-to-end latency | Host scheduler time per step |
 | B11a | B | Automatic prefix caching | TTFT on the shared-prefix mix | Cache hit rate |
 | B11b | B | Chunked prefill, 512-token budget | 99th percentile inter-token latency during the 4K arrival | Inter-token latency timeline |
-| Ref | both | Official vLLM and llama.cpp | Tokens/s, TTFT, 99th percentile inter-token latency | Gap explanation |
+| Ref | both | Official vLLM | Tokens/s, TTFT, 99th percentile inter-token latency | Gap explanation |
 
 The "what failed" table collects every negative result by reading the result lines: A6n, continuous batching at batch size 1, speculative decoding at each K where it lost, and every Triton kernel that lost to Inductor.
 

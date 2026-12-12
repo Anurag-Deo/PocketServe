@@ -567,12 +567,11 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 17: External reference runs
 
-**Files:** Create: `benchmarks/compare_external.py`, `benchmarks/external_vllm.py`, `benchmarks/external_llamacpp.py`; Test: `tests/benchmarks/test_compare_external.py` (result conversion only)
+**Files:** Create: `benchmarks/compare_external.py`, `benchmarks/external_vllm.py`; Test: `tests/benchmarks/test_compare_external.py` (result conversion only). Owner's decision: official vLLM is the only external reference; llama.cpp is out of scope.
 
 - [ ] **Step 1:** Create `envs/vllm` with `uv venv` and install the newest vLLM that supports Python 3.13; record its version.
 - [ ] **Step 2:** `external_vllm.py` runs the same prompt files through vLLM offline inference and prints one JSON line per request with first-token time and per-token times. Its memory fraction is set so that its pool plus the 956 MiB desktop use stays below the total; the value goes into the result line.
-- [ ] **Step 3:** `external_llamacpp.py` builds llama.cpp from source with CUDA for `sm_120` into `envs/llamacpp` and runs the same prompts.
-- [ ] **Step 4:** `compare_external.py --engine vllm|llamacpp --stage A6|A12|BMAX` converts the output to `ResultLine` rows with stage IDs `REF-vllm`, `REF-llamacpp`.
+- [ ] **Step 4:** `compare_external.py --engine vllm --stage A6|A12|BMAX` converts the output to `ResultLine` rows with stage ID `REF-vllm`.
 - [ ] **Step 5:** `./check.sh` green. Integrator commits.
 
 ### Task 18: Final measurement run
