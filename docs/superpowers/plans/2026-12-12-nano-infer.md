@@ -229,6 +229,7 @@ class BlockManager:
     # new block table; raises OutOfBlocksError; cacheable=False (draft tokens awaiting verification): full blocks are not hashed, so never shared
 def commit(self, seq_id: int, num_tokens: int) -> None        # hash every full block below num_tokens that is not hashed yet
 def mark_computed(self, seq_id: int, num_tokens: int) -> None   # after the forward pass: KV of the first num_tokens exists; only then may others reuse the blocks
+def computed_prefix(self, seq_id: int) -> int   # leading tokens whose KV other sequences already computed (reused complete blocks); 0 when caching is off
 def truncate(self, seq_id: int, new_len: int) -> list[int]    # drop tokens past new_len; returns new block table
     # into a block shared with another sequence: ValueError; into a block hashed only by this sequence: remove its hash
     def free(self, seq_id: int) -> None
