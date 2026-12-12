@@ -1,14 +1,20 @@
 # BF16 saturation study
 
-Qwen3-1.7B, 512 identical requests, 76,971 generated tokens per run, separate Modal RTX PRO 6000 Blackwell GPUs. Both engines use BF16 weights and KV; EOS is ignored. vLLM is unmodified 0.35.0.
+Qwen3-1.7B, the same 512 requests on both engines, 76,971 generated tokens per run, separate Modal RTX PRO 6000 Blackwell GPUs. Both engines use BF16 weights and KV; EOS is ignored. vLLM is unmodified 0.35.0.
 
 ## Repeated finalists
 
-| Engine | Cap (observed) | Median output tok/s | Range (3 runs) | Median P99 E2E (s) |
-|---|---:|---:|---:|---:|
-| PocketServe: PyTorch Flash prefill, Triton decode | 384 | 9,090 | 9,073–9,106 | 8.28 |
-| vLLM: default attention, explicit default-equivalent budget | 384 | 11,302 | 11,282–11,346 | 6.63 |
-| vLLM: default attention, explicit default-equivalent budget | 512 | 11,845 | 11,845–11,892 | 6.46 |
+Each number is the median of the per-trial statistic over three runs. The throughput range is the min–max over those runs.
+
+| Engine | Cap (observed) | TTFT p50 (ms) | ITL p99 (ms) | TPOT p50 / p99 (ms) | E2E p99 (s) | Output tok/s | tok/s range |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PocketServe: PyTorch Flash prefill, Triton decode | 384 | 962.0 | 159.9 | 27.6 / 51.6 | 8.28 | 9,090 | 9,073–9,106 |
+| vLLM: default attention, explicit default-equivalent budget | 384 | 1,001.6 | 158.7 | 22.4 / 43.3 | 6.63 | 11,302 | 11,282–11,346 |
+| vLLM: default attention, explicit default-equivalent budget | 512 | 997.4 | 167.7 | 23.1 / 58.5 | 6.46 | 11,845 | 11,845–11,892 |
+
+TTFT is arrival to first token; E2E is arrival to completion. ITL pools gaps between adjacent tokens across requests. TPOT averages those gaps within each request before computing the percentile across requests. Output tok/s counts generated tokens only and uses the entire burst wall time.
+
+These are **in-process burst** latencies, not the [article's Poisson serving latencies](https://easonhuang.dev/blog/llm_inference_engine) or an HTTP SLO. PocketServe's per-request clock starts after enqueue; vLLM's starts before submitting the burst. Don't read the TTFT difference as a PocketServe win. The archived PocketServe rows contain the percentiles shown here, not the article's full p50/p90/p99 set.
 
 PocketServe reached **80.4% at the same cap** and **76.7% of vLLM’s best median**. Strongest unshipped prototype: 9,243 tok/s with finer graph buckets.
 
@@ -30,6 +36,6 @@ One run per cap in the matched sweep. All caps were reached. The burst ends at 5
 ## Artifacts
 
 - [PocketServe raw rows](pocketserve.jsonl) (experiment label added; failed gates are not throughput results)
-- [vLLM compact rows](vllm.jsonl) (request traces retained on Modal; shapes and token counts checked against the common input)
+- [vLLM compact rows](vllm.jsonl) (ITL and TPOT derived from archived streaming request gaps; non-streaming control has no token latencies; traces retained on Modal)
 - [Trace-derived kernel totals](profiles.json), [paged attention probe](native-microbench.json), [provenance](manifest.json)
 - [Decisions, caveats, and reproduction](../../../state.md)
