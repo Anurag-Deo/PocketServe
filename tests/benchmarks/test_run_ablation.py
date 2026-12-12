@@ -1,5 +1,6 @@
 """Regression coverage for benchmark workload and measurement boundaries."""
 
+import json
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,181 @@ from nano_infer.quant.pack_int4 import PackedInt4
 from nano_infer.serving.block_manager import OutOfBlocksError
 from nano_infer.serving.engine import Generation, KvStats, RunResult
 from viz.generate_blog_assets import _workload_matches
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--stage", "BMAX", "--workload-input", "WORKLOAD"], "--concurrency"),
+        (["--stage", "BMAX", "--concurrency", "1"], "--workload-input"),
+        (["--stage", "B9", "--workload-input", "WORKLOAD", "--concurrency", "1"], "BMAX"),
+        (["--all", "--workload-input", "WORKLOAD", "--concurrency", "1"], "BMAX"),
+        (
+            ["--stage", "BMAX", "--workload-input", "WORKLOAD", "--concurrency", "1", "--quick"],
+            "--quick",
+        ),
+        (
+            [
+                "--stage",
+                "BMAX",
+                "--workload-input",
+                "WORKLOAD",
+                "--concurrency",
+                "1",
+                "--set",
+                "max_batch_size=2",
+            ],
+            "max_batch_size",
+        ),
+        (
+            ["--stage", "BMAX", "--workload-input", "WORKLOAD", "--concurrency", "1", "1"],
+            "duplicate",
+        ),
+        (["--stage", "BMAX", "--workload-input", "WORKLOAD", "--concurrency", "0"], "concurrency"),
+        (["--stage", "BMAX", "--workload-input", "WORKLOAD", "--concurrency", "3"], "concurrency"),
+        (
+            [
+                "--stage",
+                "BMAX",
+                "--workload-input",
+                "WORKLOAD",
+                "--concurrency",
+                "1",
+                "--set",
+                "max_seq_len=3",
+            ],
+            "max_seq_len",
+        ),
+    ],
+)
+def test_exported_workload_rejects_invalid_cli_before_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    message: str,
+) -> None:
+    path = tmp_path / "workload.json"
+    path.write_text(
+        json.dumps(
+            [
+                {"prompt_ids": [1, 2], "max_new_tokens": 2, "temperature": 0},
+                {"prompt_ids": [3], "max_new_tokens": 3, "temperature": 0},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["run_ablation", *(str(path) if a == "WORKLOAD" else a for a in arguments)]
+    )
+    monkeypatch.setattr(run_ablation, "gpu_lock", lambda: pytest.fail("GPU lock acquired"))
+    with pytest.raises(SystemExit) as exc:
+        run_ablation.main()
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '[{"prompt_ids":[1],"max_new_tokens":1,"temperature":0.5}]',
+        '[{"prompt_ids":[1],"max_new_tokens":1,"temperature":0,"arrival_step":1}]',
+        '[{"prompt_ids":[],"max_new_tokens":1,"temperature":0}]',
+        "not json",
+    ],
+)
+def test_exported_workload_rejects_unsupported_or_invalid_data_before_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+) -> None:
+    path = tmp_path / "workload.json"
+    path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_ablation", "--stage", "BMAX", "--workload-input", str(path), "--concurrency", "1"],
+    )
+    monkeypatch.setattr(run_ablation, "gpu_lock", lambda: pytest.fail("GPU lock acquired"))
+    with pytest.raises(SystemExit) as exc:
+        run_ablation.main()
+    assert exc.value.code == 2
+
+
+def test_exported_workload_runs_only_cumulative_caps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "workload.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "prompt_ids": [1, 2],
+                    "max_new_tokens": 2,
+                    "temperature": 0,
+                    "workload_kind": "peak-variable",
+                },
+                {
+                    "prompt_ids": [3],
+                    "max_new_tokens": 3,
+                    "temperature": 0,
+                    "workload_kind": "peak-variable",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rows = []
+    gate = GateReport(True, 100, 0, 0, "ok")
+
+    class Engine:
+        def __init__(self, _config: object, eos: frozenset[int], **_kwargs: object) -> None:
+            assert not eos
+            self.model = object()
+
+        def generate(self, *_args: object, **_kwargs: object) -> object:
+            return SimpleNamespace()
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_ablation",
+            "--stage",
+            "BMAX",
+            "--workload-input",
+            str(path),
+            "--concurrency",
+            "1",
+            "2",
+        ],
+    )
+    monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
+    monkeypatch.setattr(run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1]]))
+    monkeypatch.setattr(run_ablation, "resolve_model_dir", lambda _: Path("snapshot"))
+    monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
+    monkeypatch.setattr(run_ablation, "LLMEngine", Engine)
+    monkeypatch.setattr(run_ablation, "_gate_kind", lambda _: "lossless")
+    monkeypatch.setattr(run_ablation, "_lossless_gate", lambda *_: gate)
+    monkeypatch.setattr(run_ablation, "_compare_generated", lambda _a, _b, value: value)
+    monkeypatch.setattr(run_ablation, "_batch_timed_gate", lambda _a, _b, value: value)
+    monkeypatch.setattr(run_ablation, "_check_capacity", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        run_ablation, "_record", lambda *args, **kwargs: rows.append((args, kwargs))
+    )
+    assert run_ablation.main() == 0
+    assert len(rows) == 2
+    for cap, (args, kwargs) in zip((1, 2), rows, strict=True):
+        assert args[1].max_batch_size == cap
+        assert args[3] == [WorkloadRequest([1, 2], 2), WorkloadRequest([3], 3)]
+        assert args[4]["concurrency"] == cap
+        assert args[4]["workload"] == "peak-variable"
+        assert (
+            args[4]["workload_sha256"]
+            == "288f0b9b5998a02775b793258e69a6bb337f02ec9572f51924fc16e581df21bb"
+        )
+        assert kwargs["cumulative"] is True
 
 
 def test_workload_capacity_excludes_oracle() -> None:

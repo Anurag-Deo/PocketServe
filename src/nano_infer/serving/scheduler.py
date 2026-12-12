@@ -70,21 +70,24 @@ class Scheduler:
         if not continuous and not self._batch and self.blocks is not None:
             self._batch_capacity = self.blocks.num_free_blocks
         if continuous and self.blocks is not None:
-            for request in list(self.running):
-                if request not in self.running:
-                    continue
-                tokens = request.prompt_ids + request.output_ids
-                pending = tokens[request.allocated_tokens :]
+            # Preemption only removes requests from the tail, never earlier rows.
+            index = 0
+            while index < len(self.running):
+                request = self.running[index]
+                # Admission already allocated the whole prompt and any preempted output.
+                prompt_len = len(request.prompt_ids)
+                pending = request.output_ids[request.allocated_tokens - prompt_len :]
                 while pending:
                     try:
                         self.blocks.append_tokens(request.request_id, pending)
-                        request.allocated_tokens = len(tokens)
+                        request.allocated_tokens += len(pending)
                         break
                     except OutOfBlocksError:
                         victim = self.running[-1]
                         self._preempt(victim)
                         if victim is request:
                             break
+                index += 1
         limit = 1 if self.config.scheduler == "single" else self.config.max_batch_size
         if self.config.chunked_prefill:
             limit = min(limit, self.config.max_num_batched_tokens)

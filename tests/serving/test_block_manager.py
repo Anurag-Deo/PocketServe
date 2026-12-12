@@ -358,6 +358,9 @@ def test_cached_child_reserved_when_parent_evicted() -> None:
     reused = manager.allocate(4, [1, 2, 3, 4])
     assert reused[1] == first[1]
     assert reused[0] != reused[1]
+    assert manager.live_tokens([4]) == 2
+    manager.mark_computed(4, 3)
+    assert manager.live_tokens([4]) == 4
 
 
 def test_duplicate_sequence_rejected_without_leaking_blocks() -> None:

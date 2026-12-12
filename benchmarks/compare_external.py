@@ -5,6 +5,7 @@ import json
 import math
 import statistics
 import sys
+from itertools import count
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,6 +47,21 @@ def _export(stage: str) -> None:
             requests = speculative_domain(tokenizer, domain)
             save(f"a12-{domain}", requests, 0.0, f"a12-{domain}")
             save(f"a12-{domain}-temp1", requests, 1.0, f"a12-{domain}")
+    elif stage == "peak":
+        requests: list[WorkloadRequest] = []
+        seen: set[tuple[int, ...]] = set()
+        for seed in count():
+            for request in variable_mix(tokenizer, seed=seed, num_requests=64):
+                prompt = tuple(request.prompt_token_ids)
+                if prompt in seen:
+                    continue
+                seen.add(prompt)
+                requests.append(request)
+                if len(requests) == 512:
+                    break
+            if len(requests) == 512:
+                break
+        save("peak", requests, 0.0, "peak-variable")
     else:
         save("bmax", variable_mix(tokenizer, num_requests=64), 0.0, "variable")
 
@@ -230,7 +246,7 @@ def _convert(
 def main(argv: list[str] | None = None) -> None:
     """Append one converted reference measurement to the selected track file."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export", choices=("a6", "a12", "bmax"))
+    parser.add_argument("--export", choices=("a6", "a12", "bmax", "peak"))
     parser.add_argument("--input", type=Path, help="vLLM run JSON file")
     parser.add_argument("--workload-input", type=Path, help="archived JSON workload file")
     parser.add_argument("--track", choices=("A", "B"))

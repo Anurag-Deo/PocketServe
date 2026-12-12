@@ -10,7 +10,7 @@ from typing import Literal, cast, get_args
 import yaml
 
 KVMode = Literal["none", "static", "static_cat", "paged"]
-AttnBackend = Literal["eager", "sdpa", "triton"]
+AttnBackend = Literal["eager", "sdpa", "triton", "paged_flash"]
 QuantMode = Literal["bf16", "int4_naive", "int4_triton", "fp8"]
 KvDtype = Literal["bf16", "fp8", "int8"]
 Fusion = Literal["rmsnorm", "qknorm_rope", "swiglu"]
@@ -111,10 +111,19 @@ class EngineConfig:
                 raise ValueError(f"{name} requires kv_cache=paged")
         if self.scheduler == "continuous" and self.kv_cache != "paged":
             raise ValueError("scheduler=continuous requires kv_cache=paged")
-        if self.kv_cache == "paged" and self.attn_backend != "triton":
-            raise ValueError("kv_cache=paged requires attn_backend=triton")
-        if self.attn_backend == "triton" and self.kv_cache != "paged":
-            raise ValueError("attn_backend=triton requires kv_cache=paged")
+        if self.kv_cache == "paged" and self.attn_backend not in ("triton", "paged_flash"):
+            raise ValueError("kv_cache=paged requires attn_backend=triton or paged_flash")
+        if self.attn_backend in ("triton", "paged_flash") and self.kv_cache != "paged":
+            raise ValueError(f"attn_backend={self.attn_backend} requires kv_cache=paged")
+        if self.attn_backend == "paged_flash":
+            if self.kv_dtype != "bf16":
+                raise ValueError("attn_backend=paged_flash requires kv_dtype=bf16")
+            if self.block_size <= 0 or self.block_size % 256:
+                raise ValueError(
+                    "attn_backend=paged_flash requires positive block_size divisible by 256"
+                )
+            if self.spec_decode:
+                raise ValueError("attn_backend=paged_flash excludes spec_decode")
         if self.kv_dtype != "bf16" and self.kv_cache != "paged":
             raise ValueError("kv_dtype != bf16 requires kv_cache=paged")
         if self.chunked_prefill and self.scheduler != "continuous":

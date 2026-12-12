@@ -4,6 +4,7 @@ from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from hashlib import blake2b
+from itertools import islice
 
 
 class OutOfBlocksError(Exception):
@@ -279,23 +280,29 @@ class BlockManager:
 
     def allocated_slots(self) -> int:
         """Count physical slots belonging to at least one live sequence."""
-        return sum(ref > 0 for ref in self._refs) * self._block_size
+        return (len(self._refs) - self.num_free_blocks) * self._block_size
 
     def live_tokens(self, seq_ids: Sequence[int] | None = None) -> int:
         """Count computed physical slots of live sequences, counting shared slots once."""
-        live: dict[int, int] = {}
+        full_blocks: set[int] = set()
+        partial_blocks: dict[int, int] = {}
+        size = self._block_size
         sequences = (
             self._sequences.values()
             if seq_ids is None
             else (self._sequences[seq_id] for seq_id in seq_ids)
         )
         for sequence in sequences:
-            for index, block in enumerate(sequence.blocks):
-                count = max(0, min(self._block_size, sequence.computed - index * self._block_size))
-                if index in sequence.reused_blocks:
-                    count = self._block_size
-                live[block] = max(live.get(block, 0), count)
-        return sum(live.values())
+            full, tail = divmod(sequence.computed, size)
+            full_blocks.update(islice(sequence.blocks, full))
+            # Reused blocks are already computed, even after a miss in the prefix.
+            full_blocks.update(sequence.blocks[i] for i in sequence.reused_blocks if i >= full)
+            if tail:
+                block = sequence.blocks[full]
+                partial_blocks[block] = max(partial_blocks.get(block, 0), tail)
+        return len(full_blocks) * size + sum(
+            count for block, count in partial_blocks.items() if block not in full_blocks
+        )
 
     def cache_stats(self) -> PrefixCacheStats:
         """Return cumulative full-block prefix lookup statistics."""

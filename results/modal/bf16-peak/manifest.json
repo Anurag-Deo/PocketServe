@@ -1,0 +1,114 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "workload_sha256": "a808be3dced9d0addc1a2405f13090ad420a334df818ba7a08081f3a5e922d3d",
+  "total_input_tokens": 166602,
+  "total_output_tokens": 76971,
+  "portable_workload_command": "python -m benchmarks.compare_external --export peak",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "copy_bandwidth_gbs": 1469.5200027579103,
+    "bf16_tflops": 387.7689209564723,
+    "fp8_tflops": 697.1806493297219,
+    "scaled_mm_supported": true,
+    "sdpa_backends": [
+      "FLASH_ATTENTION",
+      "EFFICIENT_ATTENTION",
+      "MATH",
+      "CUDNN_ATTENTION"
+    ],
+    "sdpa_default_kernel": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 64, 4, cutlass::bfloat16_t> >, false, true, false, false, true, true, false, false>(pytorch_flash::Flash_fwd_params)",
+    "triton_version": "3.9.0",
+    "bf16_weight_bytes": 3441149952,
+    "int4_weight_bytes": 1371260928,
+    "roofline_bf16_tok_s": 427.04329170654825,
+    "roofline_int4_tok_s": 1071.656001240568,
+    "sdpa_decode_kernel": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>) (per-row Boolean mask; supported backends: EFFICIENT_ATTENTION, MATH, CUDNN_ATTENTION; unsupported backends: FLASH_ATTENTION: No available kernel. Aborting execution.)",
+    "gpu_memory_bytes": 102038896640
+  },
+  "matched_pocketserve": [
+    {
+      "device": {
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "memory_bytes": 102038896640,
+        "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "cuda": "13.2"
+      },
+      "engine": "pocketserve-baseline-b16384",
+      "caps": "128,192,256,384,64,96,32,512",
+      "precision": "BF16/BF16",
+      "workload_file_sha256": "f56bfad709aad33b289309ce78a812247c87689f6377bb5305101338563e3d88",
+      "graph": true,
+      "repeat": 1,
+      "max_num_batched_tokens": 16384,
+      "block_size": 16,
+      "source_revision": "7c7a64aa1a",
+      "source_sha256": {
+        "src/nano_infer/serving/scheduler.py": "53cacbf3e403d4ae0a3399baad2a25a78d963f9ecef6b0e01d69b4194530a736",
+        "src/nano_infer/serving/block_manager.py": "f22061db100ae16c179f80a07795678e1e4efc0e86fed66233fa00458ff27a96",
+        "benchmarks/run_ablation.py": "424ce527c6b3892be5ed2780988844080332b484d6edd0a38626225d2d7f6f3a"
+      }
+    },
+    {
+      "device": {
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "memory_bytes": 102038896640,
+        "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+        "torch": "2.15.0+cu132",
+        "triton": "3.9.0",
+        "cuda": "13.2"
+      },
+      "engine": "pocketserve-optimized-b16384",
+      "caps": "128,192,256,384,64,96,32,512",
+      "precision": "BF16/BF16",
+      "workload_file_sha256": "f56bfad709aad33b289309ce78a812247c87689f6377bb5305101338563e3d88",
+      "graph": true,
+      "repeat": 1,
+      "max_num_batched_tokens": 16384,
+      "block_size": 16,
+      "source_revision": "7c7a64aa1ae976ce2b143de8dd19210306ec9bc9",
+      "source_sha256": {
+        "src/nano_infer/serving/scheduler.py": "650f6a5a5f54e81c292fff0a7970ec315ba0aba5f7822f266447a2589272c131",
+        "src/nano_infer/serving/block_manager.py": "c61d937da6aaef31bda41c962a7f24cb08ab1369b3e9100e6a517e76cb34971f",
+        "benchmarks/run_ablation.py": "424ce527c6b3892be5ed2780988844080332b484d6edd0a38626225d2d7f6f3a"
+      }
+    }
+  ],
+  "matched_vllm": {
+    "device": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "memory_bytes": 102038896640,
+      "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "torch": "2.14.0+cu130",
+      "triton": "3.8.0",
+      "cuda": "13.0"
+    },
+    "engine": "vllm",
+    "caps": "128,192,256,384,64,96,32,512",
+    "precision": "BF16/BF16",
+    "workload_file_sha256": "f56bfad709aad33b289309ce78a812247c87689f6377bb5305101338563e3d88",
+    "repeat": 1,
+    "streaming": true
+  },
+  "final_pocketserve": {
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "source_sha256": {
+      "src/nano_infer/config.py": "3d4b8c5950b8a9513b356eb0207b98ffc76aa3eabf11a0db8b6e30baf8a207d7",
+      "src/nano_infer/model/paged_cache.py": "8c6900a4f1aadc0a88f52f7f027296d3637fe0ddceae3c0cdaa04ed35c60e55a",
+      "src/nano_infer/model/paged_flash_prefill.py": "3c1df37961c5126065843e2cb8e6e7555b1881d5546835335c8c63a8870919f1",
+      "src/nano_infer/serving/scheduler.py": "650f6a5a5f54e81c292fff0a7970ec315ba0aba5f7822f266447a2589272c131",
+      "src/nano_infer/serving/block_manager.py": "c61d937da6aaef31bda41c962a7f24cb08ab1369b3e9100e6a517e76cb34971f"
+    },
+    "workload_file_sha256": "f56bfad709aad33b289309ce78a812247c87689f6377bb5305101338563e3d88",
+    "caps": "384",
+    "repeat": 3,
+    "attn_backend": "paged_flash",
+    "block_size": 256,
+    "budget": 16384
+  },
+  "modal_volume": "pocketserve-modal-peak"
+}

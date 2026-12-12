@@ -1,5 +1,6 @@
 """Regression coverage for offline vLLM streaming measurements."""
 
+import json
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -16,6 +17,9 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
 
         def __init__(self) -> None:
             self.count = 0
+            self.vllm_config = SimpleNamespace(
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=2048, max_num_seqs=128)
+            )
 
         def add_request(self, *_args: object) -> None:
             self.count = 0
@@ -30,7 +34,8 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
     class LLM:
         """Provide the offline engine and the warm-up interface."""
 
-        def __init__(self, **_kwargs: object) -> None:
+        def __init__(self, **kwargs: object) -> None:
+            assert "max_num_batched_tokens" not in kwargs
             self.llm_engine = Engine()
 
         def generate(self, *_args: object, **_kwargs: object) -> list[object]:
@@ -60,6 +65,7 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
         enforce_eager=False,
         gpu_memory_utilization=0.8,
         concurrency=None,
+        max_num_batched_tokens=None,
         per_sequence=True,
         streaming=True,
         workload_kind="variable",
@@ -77,6 +83,8 @@ def test_streaming_records_arrival_and_each_token(monkeypatch: pytest.MonkeyPatc
     assert result["workload_kind"] == "variable"
     assert len(result["workload_sha256"]) == 64
     assert result["total_tok_s"] == pytest.approx(2.5)
+    assert result["max_num_batched_tokens"] == 2048
+    assert result["max_num_seqs"] == 128
     assert "max_concurrent_requests" not in result
     assert "Running concurrency was unavailable" in result["notes"]
 
@@ -89,6 +97,9 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
         def __init__(self) -> None:
             self.ids: list[str] = []
             self.count = 0
+            self.vllm_config = SimpleNamespace(
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=512, max_num_seqs=4)
+            )
 
         def add_request(self, request_id: str, *_args: object) -> str:
             nonlocal clock
@@ -122,6 +133,7 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
     class LLM:
         def __init__(self, **kwargs: object) -> None:
             assert kwargs["disable_log_stats"] is False
+            assert kwargs["max_num_batched_tokens"] == 512
             self.llm_engine = Engine()
 
         def generate(self, *_args: object, **_kwargs: object) -> list[object]:
@@ -153,6 +165,7 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
         enforce_eager=False,
         gpu_memory_utilization=0.8,
         concurrency=4,
+        max_num_batched_tokens=512,
         per_sequence=False,
         streaming=True,
     )
@@ -174,14 +187,19 @@ def test_batched_streaming_measures_interleaved_requests(monkeypatch: pytest.Mon
     assert first["per_token_times_ms"] == [1000.0]
     assert second["per_token_times_ms"] == [1000.0, 1000.0]
     assert result["max_concurrent_requests"] == 2
+    assert result["max_num_batched_tokens"] == 512
+    assert result["max_num_seqs"] == 4
     assert result["output_tok_s"] == pytest.approx(5 / 3.5)
     assert result["total_tok_s"] == pytest.approx(8 / 3.5)
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected"), [([], None), (["--max-num-batched-tokens", "512"], 512)]
+)
 def test_streaming_cli_does_not_require_per_sequence(
-    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, extra_args: list[str], expected: int | None
 ) -> None:
-    """Concurrent streaming is accepted by the CLI."""
+    """Concurrent streaming is accepted with either the default or explicit token budget."""
     from contextlib import nullcontext
     from pathlib import Path
 
@@ -189,10 +207,31 @@ def test_streaming_cli_does_not_require_per_sequence(
     source = path / "workload.json"
     source.write_text('[{"prompt_ids": [1], "max_new_tokens": 1, "temperature": 0}]')
     monkeypatch.setattr(external_vllm, "_gpu_lock", nullcontext)
-    monkeypatch.setattr(external_vllm, "_run", lambda args, requests: {"streaming": args.streaming})
+    monkeypatch.setattr(
+        external_vllm,
+        "_run",
+        lambda args, requests: {
+            "streaming": args.streaming,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
+        },
+    )
     output = path / "result.json"
-    external_vllm.main(["--input", str(source), "--output", str(output), "--streaming"])
-    assert output.read_text().strip() == '{\n  "streaming": true\n}'
+    external_vllm.main(
+        ["--input", str(source), "--output", str(output), "--streaming", *extra_args]
+    )
+    assert json.loads(output.read_text()) == {
+        "streaming": True,
+        "max_num_batched_tokens": expected,
+    }
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_cli_rejects_nonpositive_max_num_batched_tokens(value: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        external_vllm.main(
+            ["--input", "unused.json", "--output", "unused.json", "--max-num-batched-tokens", value]
+        )
+    assert exc.value.code == 2
 
 
 def test_workload_hash_ignores_metadata_and_normalizes_temperature(tmp_path: object) -> None:

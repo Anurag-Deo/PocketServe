@@ -1,0 +1,28 @@
+[
+  {
+    "page": 16,
+    "triton_ms": 1.354296048482259,
+    "error": "Paged KV cache block size must be divisible by 256"
+  },
+  {
+    "page": 32,
+    "triton_ms": 1.3224319616953533,
+    "error": "Paged KV cache block size must be divisible by 256"
+  },
+  {
+    "page": 64,
+    "triton_ms": 1.3055226802825928,
+    "error": "Paged KV cache block size must be divisible by 256"
+  },
+  {
+    "page": 128,
+    "triton_ms": 1.3128480116526287,
+    "error": "Paged KV cache block size must be divisible by 256"
+  },
+  {
+    "page": 256,
+    "triton_ms": 1.3147892951965332,
+    "flash_ms": 0.2135066588719686,
+    "max_err": 0.015625
+  }
+]

@@ -10,6 +10,7 @@ from nano_infer.kernels.kv_cache_triton import store_paged
 from nano_infer.kernels.paged_attn_triton import paged_decode_attention
 from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
 from nano_infer.model.attention import AttentionPlan
+from nano_infer.model.paged_flash_prefill import PagedFlashPrefill
 
 
 class PagedKVCache:
@@ -35,6 +36,7 @@ class PagedKVCache:
         if num_blocks < 1 or block_size < 1:
             raise ValueError("num_blocks and block_size must be positive")
         self._decode_modes: dict[int, tuple[weakref.ReferenceType[AttentionPlan], bool]] = {}
+        self._flash_prefill: PagedFlashPrefill | None = None
         self.pool = torch.zeros(
             (config.num_layers, 2, num_blocks, block_size, config.num_kv_heads, config.head_dim),
             device=device,
@@ -77,9 +79,9 @@ class PagedKVCache:
     def attention(
         self, q: Tensor, k: Tensor, v: Tensor, layer: int, plan: AttentionPlan, backend: AttnBackend
     ) -> Tensor:
-        """Read stored KV through the block table using paged Triton attention."""
-        if backend != "triton":
-            raise ValueError("paged KV cache requires the triton attention backend")
+        """Read stored KV through the block table with the selected paged backend."""
+        if backend not in ("triton", "paged_flash"):
+            raise ValueError("paged KV cache requires a paged attention backend")
         if plan.block_tables is None:
             raise ValueError("paged attention requires block_tables")
         key_cache, value_cache = self.pool[layer, 0], self.pool[layer, 1]
@@ -107,6 +109,10 @@ class PagedKVCache:
                 key_scales,
                 value_scales,
             )
+        if backend == "paged_flash":
+            if self._flash_prefill is None:
+                self._flash_prefill = PagedFlashPrefill()
+            return self._flash_prefill.attention(q, key_cache, value_cache, plan)
         return paged_prefill_attention(
             q,
             key_cache,

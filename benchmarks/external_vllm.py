@@ -112,10 +112,13 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
     }
     if args.concurrency is not None:
         options["max_num_seqs"] = args.concurrency
+    if args.max_num_batched_tokens is not None:
+        options["max_num_batched_tokens"] = args.max_num_batched_tokens
     if args.streaming:
         # LLM disables stats by default; V1 get_metrics() requires them.
         options["disable_log_stats"] = False
     llm = vllm.LLM(**options)
+    scheduler_config = llm.llm_engine.vllm_config.scheduler_config
     prompts = [{"prompt_token_ids": request["prompt_ids"]} for request in requests]
     params = [
         vllm.SamplingParams(
@@ -242,6 +245,8 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "enforce_eager": args.enforce_eager,
         "max_model_len": options["max_model_len"],
+        "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
+        "max_num_seqs": scheduler_config.max_num_seqs,
         "concurrency": args.concurrency,
         "per_sequence": args.per_sequence,
         "arrival_policy": "serial_service" if args.per_sequence else "burst_before_submission",
@@ -299,11 +304,16 @@ def main(argv: list[str] | None = None) -> None:
         "--streaming", action="store_true", help="measure token timing via vLLM engine steps"
     )
     parser.add_argument("--concurrency", type=int, help="vLLM maximum number of sequences")
+    parser.add_argument(
+        "--max-num-batched-tokens", type=int, help="vLLM maximum tokens per scheduler iteration"
+    )
     args = parser.parse_args(argv)
     if not 0 < args.gpu_memory_utilization <= 1:
         parser.error("--gpu-memory-utilization must be in (0, 1]")
     if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be positive")
+    if args.max_num_batched_tokens is not None and args.max_num_batched_tokens < 1:
+        parser.error("--max-num-batched-tokens must be positive")
     if args.per_sequence and args.concurrency not in (None, 1):
         parser.error("--per-sequence cannot be combined with concurrency greater than 1")
     try:

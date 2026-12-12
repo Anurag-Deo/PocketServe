@@ -242,6 +242,30 @@ def test_export_bmax_declares_variable_kind(
     assert workload[0]["workload_kind"] == "variable"
 
 
+def test_export_peak_keeps_first_distinct_prompts_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks import compare_external, external_vllm
+    from benchmarks.workloads import WorkloadRequest
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(compare_external, "resolve_model_dir", lambda _: tmp_path)
+    monkeypatch.setattr(compare_external, "load_tokenizer", lambda _: None)
+
+    def variable_mix(_tokenizer: object, *, seed: int, num_requests: int) -> list[WorkloadRequest]:
+        assert num_requests == 64
+        return [WorkloadRequest([i], seed + 1) for i in range(seed * 63, seed * 63 + 64)]
+
+    monkeypatch.setattr(compare_external, "variable_mix", variable_mix)
+    main(["--export", "peak"])
+    path = tmp_path / "workloads" / "peak.json"
+    requests, kind = external_vllm._load_workload(path)
+    assert kind == "peak-variable"
+    assert [request["prompt_ids"] for request in requests] == [[i] for i in range(512)]
+    assert [requests[i]["max_new_tokens"] for i in (63, 64, 126, 127, 511)] == [1, 2, 2, 3, 9]
+    assert all(request["temperature"] == 0.0 for request in requests)
+
+
 def test_rejects_missing_required_run_field(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

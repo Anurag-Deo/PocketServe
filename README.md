@@ -12,6 +12,10 @@ PocketServe reached **80.4% of unchanged vLLM 0.35.0 throughput at a concurrency
 
 Inductor provided most of the measured gain ([without custom fusions](results/modal/bf16-inductor-parity/parity.md)); enabling the existing RMSNorm, QK-Norm+RoPE, and SwiGLU fusions brought the cap-64 case from 79.4% to 80.4%. PocketServe uses paged Triton attention; vLLM uses FlashAttention 2. These are single-run throughput comparisons, not exact kernel or latency parity; the latency clocks have different boundaries (see [Results](#results)). Earlier RTX 5070 Laptop experiments are partial and separate from this comparison.
 
+## BF16 peak throughput
+
+On a separate 512-request burst, PocketServe reached **9,090 output tok/s** at cap 384, versus **11,302 tok/s** for vLLM at the same cap. vLLM reached **11,845 tok/s** at cap 512. These are medians of three trials on RTX PRO 6000 Blackwell, with BF16 weights and BF16 KV on both engines. See the [full sweep and raw evidence](results/modal/bf16-peak/peak.md) and [profiling and reproduction notes](state.md).
+
 ## What it implements
 
 | Area | Stages |
@@ -48,6 +52,15 @@ tests/                      mirrors the source tree
 results/                    committed measurements, oracle, tables and figures
 docs/superpowers/           the design and the implementation plan
 ```
+
+`EngineConfig` selects the optimizations; `serving/engine.py` composes them. The implementation stays with the part it changes:
+
+| Optimization | Module | Selection |
+|---|---|---|
+| Continuous batching and chunked prefill | `serving/scheduler.py`, `serving/engine.py` | `scheduler`, `chunked_prefill`, `max_num_batched_tokens` |
+| Paged KV and prefix reuse | `model/paged_cache.py`, `serving/block_manager.py` | `kv_cache`, `block_size`, `prefix_cache` |
+| Triton attention or native Flash prefill | `kernels/paged_*`, `model/paged_flash_prefill.py` | `attn_backend`; `paged_flash` keeps Triton decode and requires BF16 KV and 256-token page multiples |
+| Inductor, CUDA graphs and Triton fusions | `model/qwen3.py`, `serving/cuda_graph.py`, `kernels/` | `compile`, `cuda_graph`, `triton_fusions` |
 
 ## Reproduce
 

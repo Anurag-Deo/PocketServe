@@ -46,7 +46,8 @@ def test_paged_cache_equals_static_cache() -> None:
         torch.testing.assert_close(actual.float(), expected.float(), atol=0.008, rtol=0)
 
 
-def test_decode_attention_captures_in_cuda_graph() -> None:
+@pytest.mark.parametrize("backend", ["triton", "paged_flash"])
+def test_decode_attention_captures_in_cuda_graph(backend: str) -> None:
     """Decode metadata keeps graph capture free of host synchronizations."""
     from nano_infer.config import ModelConfig
     from nano_infer.model.attention import AttentionPlan
@@ -68,14 +69,58 @@ def test_decode_attention_captures_in_cuda_graph() -> None:
         is_decode=True,
     )
     cache.store(0, k, v, plan)
-    expected = cache.attention(q, k, v, 0, plan, "triton")
+    expected = cache.attention(q, k, v, 0, plan, backend)  # type: ignore[arg-type]
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = cache.attention(q, k, v, 0, plan, "triton")
+        actual = cache.attention(q, k, v, 0, plan, backend)  # type: ignore[arg-type]
     graph.replay()
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual[1], torch.zeros_like(actual[1]), rtol=0, atol=0)
+
+
+def test_paged_flash_prefill_mixed_rows_and_offsets() -> None:
+    """Mixed query lengths and prefixes match Triton across plans and layers."""
+    from nano_infer.config import ModelConfig
+    from nano_infer.model.attention import AttentionPlan
+    from nano_infer.model.paged_cache import PagedKVCache
+
+    torch.manual_seed(29)
+    config = ModelConfig("test", 512, 2, 4, 2, 128, 512, 128, 1e-6, 10000.0, False)
+    device = torch.device("cuda")
+    cache = PagedKVCache(config, device, 5, block_size=256)
+    cache.pool.normal_()
+    # The engine pads table rows with a valid page ID, not a slot_mapping sentinel.
+    tables = torch.tensor([[4, 1], [3, 0], [0, 0]], device=device, dtype=torch.int32)
+    plans = [
+        AttentionPlan(
+            past_lens=torch.tensor([260, 3, 0], device=device),
+            tok_lens=torch.tensor([1, 5, 3], device=device),
+            cu_seqlens=torch.tensor([0, 1, 6, 9], device=device),
+            logit_positions=torch.tensor([], device=device),
+            block_tables=tables,
+            slot_mapping=torch.tensor([260, 771, 772, 773, 774, 775, 0, 1, 2], device=device),
+            is_decode=False,
+        ),
+        AttentionPlan(
+            past_lens=torch.tensor([10, 1, 2], device=device),
+            tok_lens=torch.tensor([2, 3, 4], device=device),
+            cu_seqlens=torch.tensor([0, 2, 5, 9], device=device),
+            logit_positions=torch.tensor([], device=device),
+            block_tables=tables,
+            slot_mapping=torch.tensor([1034, 1035, 769, 770, 771, 2, 3, 4, 5], device=device),
+            is_decode=False,
+        ),
+    ]
+    q = torch.randn((9, 4, 128), device=device, dtype=torch.bfloat16)
+    k = torch.randn((9, 2, 128), device=device, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    for plan in (plans[0], plans[0], plans[1], plans[0]):
+        for layer in range(2):
+            cache.store(layer, k, v, plan)
+            expected = cache.attention(q, k, v, layer, plan, "triton")
+            actual = cache.attention(q, k, v, layer, plan, "paged_flash")
+            torch.testing.assert_close(actual, expected, atol=0.015625, rtol=0.015625)
 
 
 def test_attention_decides_mode_once_per_plan(monkeypatch: pytest.MonkeyPatch) -> None:

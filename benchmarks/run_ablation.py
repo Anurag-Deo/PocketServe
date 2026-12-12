@@ -42,6 +42,7 @@ from nano_infer.serving.speculative import SpecResult, SpeculativeDecoder
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from benchmarks.external_vllm import _load_workload, _workload_sha256
 from benchmarks.stages import STAGES, run_matrix
 from benchmarks.workloads import (
     WorkloadRequest,
@@ -797,6 +798,8 @@ def main() -> int:
     parser.add_argument("--set", dest="overrides", nargs="+", action="extend", default=[])
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--workload-input", type=Path, help="exported offline workload JSON")
+    parser.add_argument("--concurrency", type=int, nargs="+", help="concurrency caps for BMAX")
     parser.add_argument(
         "--refresh-hardware",
         action="store_true",
@@ -809,6 +812,40 @@ def main() -> int:
         overrides = parse_overrides(args.overrides)
     except ValueError as exc:
         parser.error(str(exc))
+    input_runs: list[tuple[list[WorkloadRequest], dict[str, Any], dict[str, Any]]] | None = None
+    if args.workload_input is not None or args.concurrency is not None:
+        if args.workload_input is None or args.concurrency is None:
+            parser.error("--workload-input and --concurrency must be supplied together")
+        if args.stage != "BMAX":
+            parser.error("--workload-input requires --stage BMAX")
+        if args.quick:
+            parser.error("--quick cannot be used with --workload-input")
+        if "max_batch_size" in overrides:
+            parser.error("--set max_batch_size cannot be used with --workload-input")
+        try:
+            wire_requests, workload_kind = _load_workload(args.workload_input)
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid workload: {exc}")
+        if any(request["temperature"] != 0 for request in wire_requests):
+            parser.error("--workload-input supports only temperature 0")
+        if len(set(args.concurrency)) != len(args.concurrency):
+            parser.error("duplicate concurrency caps are not allowed")
+        if any(cap < 1 or cap > len(wire_requests) for cap in args.concurrency):
+            parser.error("concurrency caps must be between 1 and the workload size")
+        digest = _workload_sha256(wire_requests)
+        requests = [
+            WorkloadRequest(request["prompt_ids"], request["max_new_tokens"])
+            for request in wire_requests
+        ]
+        if "max_seq_len" in overrides:
+            max_len = overrides["max_seq_len"]
+            if type(max_len) is not int or max_len < _workload_capacity(requests):
+                parser.error("--set max_seq_len must fit every archived prompt and generation")
+        provenance = {"workload": workload_kind or "unclassified", "workload_sha256": digest}
+        input_runs = [
+            (requests, {"concurrency": cap, **provenance}, {"max_batch_size": cap})
+            for cap in args.concurrency
+        ]
     failed_tracks: set[str] = set()
     with gpu_lock():
         try:
@@ -827,10 +864,15 @@ def main() -> int:
             if base.model_id not in snapshots:
                 snapshots[base.model_id] = resolve_model_dir(base.model_id)
             model_dir = snapshots[base.model_id]
-            tokenizer = load_tokenizer(model_dir)
             eos_ids: frozenset[int] = frozenset()
-            runs = _stage_runs(stage_id, args.quick, tokenizer, overrides)
+            if input_runs is None:
+                tokenizer = load_tokenizer(model_dir)
+                runs = _stage_runs(stage_id, args.quick, tokenizer, overrides)
+            else:
+                runs = input_runs
             for matrix in run_matrix(stage_id):
+                if input_runs is not None and not matrix.cumulative:
+                    continue
                 if stage.track in failed_tracks:
                     break
                 for requests, variant, workload_flags in runs:

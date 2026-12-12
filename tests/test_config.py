@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from nano_infer.config import EngineConfig, ModelConfig
+from nano_infer.config import EngineConfig, KvDtype, KVMode, ModelConfig
 from nano_infer.hub import resolve_model_dir
 
 
@@ -97,6 +97,62 @@ def test_triton_attention_requires_paged_cache(cache: str) -> None:
     """Reject reference caches with the paged-only attention backend."""
     with pytest.raises(ValueError, match=r"attn_backend.*kv_cache|kv_cache.*attn_backend"):
         replace(EngineConfig(), kv_cache=cache, attn_backend="triton").validate()  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("cache", ["none", "static", "static_cat"])
+def test_paged_flash_requires_paged_cache(cache: KVMode) -> None:
+    """Flash prefill must not be selected for reference caches."""
+    with pytest.raises(ValueError, match=r"attn_backend.*kv_cache|kv_cache.*attn_backend"):
+        replace(EngineConfig(), kv_cache=cache, attn_backend="paged_flash").validate()
+
+
+@pytest.mark.parametrize("block_size", [0, -256, 16, 255, 257])
+def test_paged_flash_rejects_invalid_block_size(block_size: int) -> None:
+    """Torch's paged FlashAttention requires positive 256-token multiples."""
+    with pytest.raises(ValueError, match="block_size"):
+        replace(
+            EngineConfig(), kv_cache="paged", attn_backend="paged_flash", block_size=block_size
+        ).validate()
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp8", "int8"])
+def test_paged_flash_rejects_quantized_kv(kv_dtype: KvDtype) -> None:
+    """Flash prefill reads BF16 pages, not quantized pages and scales."""
+    with pytest.raises(ValueError, match="kv_dtype"):
+        replace(
+            EngineConfig(),
+            kv_cache="paged",
+            attn_backend="paged_flash",
+            block_size=256,
+            kv_dtype=kv_dtype,
+        ).validate()
+
+
+def test_paged_flash_rejects_speculative_decoding() -> None:
+    """Speculative verification captures a prefill graph that cannot sync lengths."""
+    with pytest.raises(ValueError, match="spec_decode"):
+        replace(
+            EngineConfig(),
+            kv_cache="paged",
+            attn_backend="paged_flash",
+            block_size=256,
+            spec_decode=True,
+        ).validate()
+
+
+@pytest.mark.parametrize("block_size", [256, 512])
+def test_paged_flash_accepts_supported_configuration(block_size: int) -> None:
+    """Supported paged configurations retain the other engine flags."""
+    replace(
+        EngineConfig(),
+        kv_cache="paged",
+        attn_backend="paged_flash",
+        block_size=block_size,
+        scheduler="continuous",
+        chunked_prefill=True,
+        prefix_cache=True,
+        cuda_graph=True,
+    ).validate()
 
 
 def test_stage_resources_do_not_depend_on_module_location(
