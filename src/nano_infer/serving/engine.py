@@ -549,11 +549,7 @@ class LLMEngine:
                 for request, end in zip(prepared.requests, prepared.end_positions, strict=True)
                 if end == len(request.prompt_ids) + len(request.output_ids)
             ]
-            samples = [
-                sample(logits[i : i + 1], request.params, generator)
-                for i, request in enumerate(ready)
-            ]
-            tokens = torch.cat(samples).tolist() if samples else []
+            tokens = sample_many(logits, [request.params for request in ready], generator)
             if return_logits and ready:
                 cpu_logits = logits.detach().cpu()
                 for i, request in enumerate(ready):
