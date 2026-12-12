@@ -1,0 +1,90 @@
+{
+  "run_id": "rtxpro-6000-52f9889-v1",
+  "started_at": "2026-12-12T15:01:46.478575+00:00",
+  "batch_invariance_requested": true,
+  "source_revision": "52f98897b5c0f6ddbc64a56b8c193af2030e450e",
+  "source_revision_note": "Caller-supplied; the image copies the local working tree.",
+  "workloads": {
+    "profile_A1": {
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "benchmarks.profile_step",
+        "--stage",
+        "A1",
+        "--out",
+        "/outputs/rtxpro-6000-52f9889-v1/traces/A1.json"
+      ],
+      "started_at": "2026-12-12T15:01:51.484309+00:00",
+      "exit_code": 0,
+      "status": "success",
+      "finished_at": "2026-12-12T15:02:07.183271+00:00"
+    },
+    "profile_A4": {
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "benchmarks.profile_step",
+        "--stage",
+        "A4",
+        "--out",
+        "/outputs/rtxpro-6000-52f9889-v1/traces/A4.json"
+      ],
+      "started_at": "2026-12-12T15:02:08.231615+00:00",
+      "exit_code": 0,
+      "status": "success",
+      "finished_at": "2026-12-12T15:02:23.744388+00:00"
+    },
+    "microbench": {
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "benchmarks.microbench_ops"
+      ],
+      "started_at": "2026-12-12T15:02:24.884513+00:00",
+      "exit_code": 0,
+      "status": "success",
+      "finished_at": "2026-12-12T15:02:37.418845+00:00"
+    },
+    "batch_invariance": {
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "benchmarks.batch_invariance",
+        "--output",
+        "/outputs/rtxpro-6000-52f9889-v1/batch_invariance.json"
+      ],
+      "started_at": "2026-12-12T15:02:38.258107+00:00",
+      "exit_code": 0,
+      "status": "success",
+      "finished_at": "2026-12-12T15:02:49.496748+00:00"
+    }
+  },
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_total_memory_bytes": 102038896640,
+    "compute_capability": [
+      12,
+      0
+    ],
+    "torch_version": "2.15.0+cu132",
+    "triton_version": "3.9.0",
+    "python_version": "3.13.0",
+    "model_snapshot": "/root/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "uv_lock_sha256": "5835179a8174cb3645bab00ef7ef9e0b47ce7ad04195484ff6a733c50d31e13f"
+  },
+  "status": "success",
+  "finished_at": "2026-12-12T15:02:50.357665+00:00"
+}

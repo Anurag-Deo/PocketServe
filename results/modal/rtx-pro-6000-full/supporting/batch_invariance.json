@@ -1,0 +1,73 @@
+{
+  "stage": "B10",
+  "gpu": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "total_memory_bytes": 102038896640
+  },
+  "model_id": "Qwen/Qwen3-1.7B",
+  "model_snapshot": "/root/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "config": {
+    "model_id": "Qwen/Qwen3-1.7B",
+    "kv_cache": "paged",
+    "attn_backend": "triton",
+    "compile": "none",
+    "cuda_graph": true,
+    "triton_fusions": [],
+    "quant": "bf16",
+    "int4_group_size": 128,
+    "int4_method": "rtn",
+    "kv_dtype": "bf16",
+    "block_size": 16,
+    "scheduler": "continuous",
+    "prefix_cache": false,
+    "chunked_prefill": false,
+    "max_num_batched_tokens": 512,
+    "spec_decode": false,
+    "draft_model_id": "Qwen/Qwen3-0.6B",
+    "spec_k": 4,
+    "max_batch_size": 8,
+    "max_seq_len": 192,
+    "kv_pool_fraction": 0.85
+  },
+  "workload": {
+    "source": "benchmarks/prompts/track_a_prompts.json",
+    "prompt_layout": "rows 0-6: 128-token slices of track_a_prompt(1024); row 7: track_a_prompt(128)",
+    "batch_size": 8,
+    "target_request_id": 7,
+    "prompt_lengths": [
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      128
+    ],
+    "max_new_tokens": 64,
+    "temperature": 0.0,
+    "eos_token_ids": [],
+    "prompt_sha256": [
+      "cebc5e8b30e10114c985e7965f822fb595e398773f794953dc34aed3c8a14546",
+      "e8286054399610bf6efffc7e380083a1048314bedc4259e4bf0453710e0b5aa8",
+      "e0d8dc95b3d3d3b37cdf08c18bdd0ab0db3e1e36438de75bc3981c38a8682a04",
+      "24c10a84071483ba2657ec44d7c9d4e016c832d8d073c56892ead53a006b2df0",
+      "618dd97019cb06a30bcca1ccd52aa2888529e8ec7c6f84d615be648ee9b454b7",
+      "789e3477ce3e381414e7ff76c7c67699ddeeee1aed8d5858f1ab57e5219f3b99",
+      "9cdf52c832e1ac0ebec5c31c041323d12e94c49bb2ae19331c7180d88fb4b9f0",
+      "a70e4a4cc62b13431e499a680af0b66bdd13bbf3c4aabdaf1717f27b98f4ec16"
+    ],
+    "alone_generated_tokens": 64,
+    "batch_generated_tokens": 64
+  },
+  "peak_concurrent_requests": 8,
+  "max_logit_diff": 0.625,
+  "compared_positions": 29,
+  "first_divergence": {
+    "step": 28,
+    "alone_token_id": 15175,
+    "batch_token_id": 537,
+    "alone_margin": 0.125,
+    "batch_margin": 0.0
+  }
+}
