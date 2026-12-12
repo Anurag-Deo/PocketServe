@@ -226,6 +226,73 @@ def test_failed_gate_stops_each_track_without_timing(monkeypatch: pytest.MonkeyP
     assert failures == ["A0", "B8"]
 
 
+def test_cumulative_gate_model_is_released_between_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A correctness-check model cannot accumulate GPU allocations across workload lengths."""
+    created: list[dict[str, object]] = []
+    matrix_configs = [
+        replace(EngineConfig.for_stage("A7"), max_seq_len=160),
+        replace(EngineConfig.for_stage("A7"), max_seq_len=4096),
+    ]
+    original_configure = run_ablation._configure
+
+    def configure(stage: str, overrides: dict[str, object], **defaults: object):
+        if matrix_configs:
+            return matrix_configs.pop(0)
+        return original_configure(stage, overrides, **defaults)
+
+    class Engine:
+        def __init__(self, _config: object, _eos: object, **kwargs: object) -> None:
+            if "model" not in kwargs:
+                created.append(kwargs)
+            self.model = object()
+
+        def generate(self, *_args: object, **_kwargs: object) -> object:
+            return SimpleNamespace()
+
+    monkeypatch.setattr("sys.argv", ["run_ablation", "--stage", "A7", "--quick"])
+    monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
+    monkeypatch.setattr(
+        run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1] * 3000])
+    )
+    monkeypatch.setattr(run_ablation, "resolve_model_dir", lambda _: Path("snapshot"))
+    monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
+    monkeypatch.setattr(run_ablation, "LLMEngine", Engine)
+    monkeypatch.setattr(run_ablation, "_check_capacity", lambda *args: None)
+    monkeypatch.setattr(run_ablation, "_configure", configure)
+    monkeypatch.setattr(run_ablation, "_baseline_ppl", lambda *args: 1.0)
+    monkeypatch.setattr(
+        run_ablation,
+        "_lossy_gate",
+        lambda *_: (GateReport(True, 100, 0, 0, "ok"), 1.0, 0.0),
+    )
+    monkeypatch.setattr(
+        run_ablation,
+        "_compare_generated",
+        lambda _a, _b, gate: GateReport(True, 100, 0, 0, gate.detail),
+    )
+    monkeypatch.setattr(run_ablation, "_record", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        run_ablation,
+        "run_matrix",
+        lambda _: [SimpleNamespace(flags={}, cumulative=True)],
+    )
+    monkeypatch.setattr(
+        run_ablation,
+        "_stage_runs",
+        lambda *args: [
+            ([WorkloadRequest([1] * 128, 32)], {}, {}),
+            ([WorkloadRequest([1] * 1024, 32)], {}, {}),
+        ],
+    )
+    assert run_ablation.main() == 0
+    assert len(created) == 2
+    assert len({kwargs["num_blocks"] for kwargs in created}) == 2
+
+
 def test_unsupported_fp8_is_a_result_not_a_failed_track(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unsupported FP8 probe records a boundary without running the engine."""
     statuses = []

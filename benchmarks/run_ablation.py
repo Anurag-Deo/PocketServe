@@ -895,9 +895,16 @@ def main() -> int:
                         baselines[config.model_id] = _baseline_ppl(
                             oracle, config.model_id, model_dir
                         )
-                    quality = LLMEngine(
-                        gate_config, eos_ids, model_dir=model_dir, num_blocks=gate_blocks
-                    )
+                    try:
+                        quality = LLMEngine(
+                            gate_config, eos_ids, model_dir=model_dir, num_blocks=gate_blocks
+                        )
+                    except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                        _record_status(
+                            stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                        )
+                        torch.cuda.empty_cache()
+                        continue
                     model = quality.model
                     ppl = kl = None
                     gate: GateReport | None = None
@@ -992,7 +999,8 @@ def main() -> int:
                             _record_status(
                                 stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                             )
-                            del target, model
+                            del target
+                            model = None
                             torch.cuda.empty_cache()
                             continue
                         assert target_gate is not None
@@ -1004,7 +1012,8 @@ def main() -> int:
                             _record_status(
                                 stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                             )
-                            del target, model
+                            del target
+                            model = None
                             torch.cuda.empty_cache()
                             continue
                         timed_target_gate = _compare_generated(
@@ -1046,7 +1055,8 @@ def main() -> int:
                             _record_status(
                                 stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                             )
-                            del target, model
+                            del target
+                            model = None
                             torch.cuda.empty_cache()
                             continue
                         del target
@@ -1169,7 +1179,8 @@ def main() -> int:
                             _record_status(
                                 stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                             )
-                            del engine, model
+                            del engine
+                            model = None
                             torch.cuda.empty_cache()
                             continue
                         assert quality_check is not None
@@ -1184,7 +1195,8 @@ def main() -> int:
                             _record_status(
                                 stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                             )
-                            del engine, model
+                            del engine
+                            model = None
                             torch.cuda.empty_cache()
                             continue
                         if not gate.passed:
@@ -1218,6 +1230,8 @@ def main() -> int:
                         _record_status(
                             stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                         )
+                        model = None
+                        torch.cuda.empty_cache()
                     except ValueError as exc:
                         if "request exceeds available KV block capacity" not in str(exc):
                             raise
