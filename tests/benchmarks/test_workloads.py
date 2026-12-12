@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from benchmarks.workloads import (
@@ -53,14 +54,16 @@ def test_sdpa_probe_uses_engine_prefill_and_decode_calls(monkeypatch: pytest.Mon
     from benchmarks import hardware_roofline
 
     shapes: list[tuple[int, int]] = []
-    causal: list[bool] = []
+    calls: list[dict[str, object]] = []
 
-    def inputs(query: int, context: int) -> tuple[object, object, object]:
+    def inputs(query: int, context: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         shapes.append((query, context))
-        return object(), object(), object()
+        q = torch.zeros((2, 16, query, 2))
+        k = torch.zeros((2, 8, context, 2))
+        return q, k, torch.zeros_like(k)
 
     def attention(*args: object, **kwargs: object) -> None:
-        causal.append(bool(kwargs["is_causal"]))
+        calls.append(kwargs)
 
     class Profiler:
         def __enter__(self) -> "Profiler":
@@ -79,7 +82,14 @@ def test_sdpa_probe_uses_engine_prefill_and_decode_calls(monkeypatch: pytest.Mon
     monkeypatch.setattr(hardware_roofline, "profile", lambda **_: Profiler())
     backends, prefill, decode = hardware_roofline._sdpa_probe()
     assert shapes == [(128, 128), (1, 4096)]
-    assert causal == [True] * 5 + [False] * 5
+    assert len(calls) == 10
+    assert all(call["is_causal"] is True and call["attn_mask"] is None for call in calls[:5])
+    for call in calls[5:]:
+        mask = call["attn_mask"]
+        assert call["is_causal"] is False
+        assert isinstance(mask, torch.Tensor)
+        assert mask.shape == (2, 1, 1, 4096) and mask.dtype == torch.bool
+        assert mask.all()
     assert len(backends) == 4 and prefill == "kernel" and "kernel" in decode
 
 

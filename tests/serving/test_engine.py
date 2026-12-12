@@ -163,6 +163,40 @@ def test_paged_pool_sizing_follows_largest_warmup_step(
     assert seen_at_read == [(19, [16, 1, 1, 1])]
 
 
+def test_workload_warmup_uses_actual_static_batches(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    """Disjoint batches warm separately, while simultaneous prompts are padded."""
+    config = EngineConfig(
+        model_id="random",
+        kv_cache="paged",
+        attn_backend="triton",
+        scheduler="static",
+        max_batch_size=3,
+        max_seq_len=16,
+        kv_pool_fraction=0.002,
+    )
+    original = make_engine(config, frozenset())
+    seen: list[list[int]] = []
+
+    def capture(_model: object, inputs: tuple[object, ...]) -> None:
+        plan = inputs[2]
+        assert isinstance(plan, AttentionPlan)
+        seen.append(plan.tok_lens.tolist())
+
+    hook = original.model.register_forward_pre_hook(capture)
+    LLMEngine(
+        config,
+        frozenset(),
+        original.device,
+        model=original.model,
+        num_blocks=2,
+        warmup_lengths=[[2, 3], [16]],
+    )
+    hook.remove()
+    assert seen == [[3, 3], [16]]
+
+
 def test_static_paged_reserves_decode_blocks_before_admission(
     make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
 ) -> None:
@@ -245,6 +279,9 @@ def test_engine_can_share_model_and_set_paged_capacity(
         max_seq_len=16,
         kv_pool_fraction=0.002,
     )
+    from dataclasses import replace
+
+    cfg = replace(cfg, model_id="random")
     original = make_engine(cfg, frozenset())
     shared = LLMEngine(cfg, frozenset(), original.device, model=original.model, num_blocks=2)
     assert shared.model is original.model
@@ -352,6 +389,113 @@ def test_wasted_pct_static_vs_paged(
     assert static_result.kv.wasted_pct > paged_result.kv.wasted_pct
     assert paged_result.kv.num_blocks > 0
     assert 0 < paged_result.kv.live_tokens <= paged_result.kv.allocated_slots
+
+
+def test_padded_host_preparation_is_timed(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU planning counts as scheduling but staging does not."""
+    from nano_infer.runtime import StepTimer
+    from nano_infer.serving.request import Request
+    from nano_infer.serving.scheduler import Scheduler
+
+    engine = make_engine(
+        EngineConfig(scheduler="static", max_batch_size=2, max_seq_len=16), frozenset()
+    )
+    scheduler = Scheduler(None, engine.config)
+    scheduler.add(Request(0, [1, 2], SamplingParams()))
+    scheduler.add(Request(1, [3, 4, 5, 6], SamplingParams()))
+    clock = 0
+    prepare_host, stage = engine._prepare_host, engine._stage
+
+    def host(requests: list[Request]):
+        nonlocal clock
+        result = prepare_host(requests)
+        clock += 7_000_000
+        return result
+
+    def staging(plan):
+        nonlocal clock
+        clock += 100_000_000
+        return stage(plan)
+
+    monkeypatch.setattr("nano_infer.runtime.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(engine, "_prepare_host", host)
+    monkeypatch.setattr(engine, "_stage", staging)
+    timer = StepTimer()
+    prepared, _ = engine._timed_step(scheduler, 0, timer)
+    assert prepared is not None and prepared.plan.tok_lens.tolist() == [4, 4]
+    assert timer.host_ms() == [7.0]
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_finished_static_rows_are_not_live_kv(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine], paged: bool
+) -> None:
+    """A finished row remains reserved but does not contribute live slots."""
+    config = EngineConfig(
+        kv_cache="paged" if paged else "static",
+        attn_backend="triton" if paged else "sdpa",
+        scheduler="static",
+        max_batch_size=2,
+        max_seq_len=16,
+        block_size=4,
+        kv_pool_fraction=0.002,
+    )
+    engine = make_engine(config, frozenset())
+    result = engine.generate(
+        [[1, 2], [3, 4]], [SamplingParams(max_new_tokens=1), SamplingParams(max_new_tokens=4)]
+    )
+    assert result.kv.live_tokens == 5
+    assert result.kv.allocated_slots > result.kv.live_tokens
+
+
+def test_chunked_prefill_live_kv_tracks_completed_chunks(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    """The admitted but not yet computed prompt does not occupy live KV."""
+    config = EngineConfig(
+        kv_cache="paged",
+        attn_backend="triton",
+        scheduler="continuous",
+        chunked_prefill=True,
+        max_num_batched_tokens=2,
+        max_batch_size=1,
+        max_seq_len=16,
+        block_size=4,
+        kv_pool_fraction=0.002,
+    )
+    engine = make_engine(config, frozenset())
+    assert engine.blocks is not None
+    live: list[int] = []
+
+    def capture(_model: object, _inputs: tuple[object, ...]) -> None:
+        assert engine.blocks is not None
+        live.append(engine.blocks.live_tokens())
+
+    hook = engine.model.register_forward_pre_hook(capture)
+    result = engine.generate([[1, 2, 3, 4, 5, 6]], SamplingParams(max_new_tokens=1))
+    hook.remove()
+    assert live == [0, 2, 4]
+    assert result.kv.live_tokens == 6
+    assert result.kv.allocated_slots == 8
+
+
+def test_shared_model_must_match_engine_options(
+    make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
+) -> None:
+    """Reusing BF16 weights for an INT4-labelled run is rejected."""
+    from dataclasses import replace
+
+    config = EngineConfig(model_id="random", max_batch_size=1, max_seq_len=16)
+    engine = make_engine(config, frozenset())
+    with pytest.raises(ValueError, match="quant"):
+        LLMEngine(
+            replace(config, quant="int4_naive"), frozenset(), engine.device, model=engine.model
+        )
+    with pytest.raises(ValueError, match="model_id"):
+        LLMEngine(replace(config, model_id="other"), frozenset(), engine.device, model=engine.model)
 
 
 def test_static_prefill_pads_to_longest_prompt(

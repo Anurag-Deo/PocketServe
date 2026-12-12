@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.compare_external import main
+from benchmarks.compare_external import _convert, main
 from benchmarks.workloads import track_a_prompt
 
 
@@ -32,8 +32,8 @@ def test_converts_vllm_run_to_track_result(tmp_path: Path) -> None:
                 "output_tok_s": 40.0,
                 "ttft_ms": 123.0,
                 "per_request": [
-                    {"generated_tokens": 32, "wall_time_s": None},
-                    {"generated_tokens": 48, "wall_time_s": None},
+                    {"generated_tokens": 32, "prompt_len": 100, "wall_time_s": None},
+                    {"generated_tokens": 48, "prompt_len": 120, "wall_time_s": None},
                 ],
                 "timestamp": "2026-12-12T12:00:00+00:00",
                 "notes": "Per-token timestamps unavailable.",
@@ -58,7 +58,8 @@ def test_converts_vllm_run_to_track_result(tmp_path: Path) -> None:
     result = json.loads((tmp_path / "track_b.jsonl").read_text(encoding="utf-8"))
     assert result["stage_id"] == "REF-vllm"
     assert result["track"] == "B"
-    assert result["total_tok_s"] == 40.0
+    assert result["total_tok_s"] == 150.0
+    assert result["output_tok_s"] == 40.0
     assert "decode_tok_s" not in result
     assert result["num_requests"] == 2
     assert result["variant"]["total_generated_tokens"] == 80
@@ -71,6 +72,42 @@ def test_converts_vllm_run_to_track_result(tmp_path: Path) -> None:
     assert result["torch_version"] == "2.14.0+cu130"
     assert result["triton_version"] == "3.9.0"
     assert "ttft_ms" not in result
+
+
+def test_streaming_latencies_are_converted() -> None:
+    """Per-sequence arrivals and token gaps survive conversion into published metrics."""
+    data = {
+        "vllm_version": "0.35",
+        "model": "m",
+        "dtype": "bf16",
+        "enforce_eager": False,
+        "gpu_memory_utilization": 0.8,
+        "timestamp": "now",
+        "gpu_name": "gpu",
+        "driver_version": "d",
+        "torch_version": "t",
+        "triton_version": "tr",
+        "num_requests": 1,
+        "total_generated_tokens": 3,
+        "wall_time_s": 1.0,
+        "output_tok_s": 3.0,
+        "notes": "streaming",
+        "per_sequence": True,
+        "per_request": [
+            {
+                "prompt_len": 7,
+                "max_new_tokens": 3,
+                "temperature": 0,
+                "ttft_ms": 10.0,
+                "per_token_times_ms": [2.0, 4.0],
+            }
+        ],
+    }
+    row = _convert(data, "A", "A6", None, "test").to_dict()
+    assert row["total_tok_s"] == 10.0 and row["output_tok_s"] == 3.0
+    assert row["ttft_ms"] == 10.0 and row["e2e_p99_ms"] == 16.0
+    assert row["first_to_last_p99_ms"] == 6.0
+    assert row["itl_p99_ms"] == pytest.approx(3.98)
 
 
 def test_export_a6_uses_the_stage_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

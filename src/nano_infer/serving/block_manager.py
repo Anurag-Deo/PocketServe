@@ -281,12 +281,19 @@ class BlockManager:
         """Count physical slots belonging to at least one live sequence."""
         return sum(ref > 0 for ref in self._refs) * self._block_size
 
-    def live_tokens(self) -> int:
-        """Count physically occupied live slots, counting shared prefixes once."""
+    def live_tokens(self, seq_ids: Sequence[int] | None = None) -> int:
+        """Count computed physical slots of live sequences, counting shared slots once."""
         live: dict[int, int] = {}
-        for sequence in self._sequences.values():
+        sequences = (
+            self._sequences.values()
+            if seq_ids is None
+            else (self._sequences[seq_id] for seq_id in seq_ids)
+        )
+        for sequence in sequences:
             for index, block in enumerate(sequence.blocks):
-                count = min(self._block_size, len(sequence.tokens) - index * self._block_size)
+                count = max(0, min(self._block_size, sequence.computed - index * self._block_size))
+                if index in sequence.reused_blocks:
+                    count = self._block_size
                 live[block] = max(live.get(block, 0), count)
         return sum(live.values())
 

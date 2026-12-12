@@ -236,6 +236,18 @@ class Qwen3Model(nn.Module):
         self, input_ids: Tensor, positions: Tensor, plan: AttentionPlan, kv: KVCache
     ) -> Tensor:
         """Return float32 logits at the requested packed token positions."""
+        if self.options.compile == "inductor":
+            with torch._dynamo.config.patch(
+                recompile_limit=128,
+                accumulated_recompile_limit=1024,
+                fail_on_recompile_limit_hit=True,
+            ):
+                return self._forward(input_ids, positions, plan, kv)
+        return self._forward(input_ids, positions, plan, kv)
+
+    def _forward(
+        self, input_ids: Tensor, positions: Tensor, plan: AttentionPlan, kv: KVCache
+    ) -> Tensor:
         if plan.is_decode is None:
             # Graph callers must provide the flag; a paged prefill is the safe fallback.
             capturing = input_ids.is_cuda and torch.cuda.is_current_stream_capturing()

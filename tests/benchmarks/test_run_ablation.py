@@ -10,10 +10,12 @@ import torch
 
 from benchmarks import profile_step, run_ablation
 from benchmarks.workloads import WorkloadRequest
-from nano_infer.config import EngineConfig
+from nano_infer.config import EngineConfig, ModelConfig
 from nano_infer.eval.correctness import GateReport
+from nano_infer.model.paged_cache import PagedKVCache
 from nano_infer.quant.pack_int4 import PackedInt4
-from nano_infer.serving.engine import Generation
+from nano_infer.serving.block_manager import OutOfBlocksError
+from nano_infer.serving.engine import Generation, KvStats, RunResult
 from viz.generate_blog_assets import _workload_matches
 
 
@@ -21,6 +23,33 @@ def test_workload_capacity_excludes_oracle() -> None:
     """The timed cache follows the requested workload, not a longer oracle prompt."""
     requests = [WorkloadRequest([1] * 128, 32)] * 8
     assert run_ablation._workload_capacity(requests) == 160
+
+
+def test_paged_capacity_uses_largest_actual_request() -> None:
+    """A long arrival is not multiplied by the number of short requests."""
+    model = ModelConfig("test", 8, 2, 2, 2, 4, 16, 16, 1e-6, 10000, True)
+    cache = PagedKVCache(model, torch.device("cpu"), 10, block_size=16)
+    engine = SimpleNamespace(cache=cache)
+    config = replace(EngineConfig.for_stage("B9"), block_size=16)
+    requests = [WorkloadRequest([1] * 100, 10)] + [WorkloadRequest([1] * 16, 8)] * 8
+    run_ablation._check_capacity(engine, requests, config)
+    with pytest.raises(OutOfBlocksError):
+        run_ablation._check_capacity(engine, [WorkloadRequest([1] * 160, 2)], config)
+
+
+def test_speculative_bandwidth_excludes_prefill_and_no_decode() -> None:
+    """No verification round yields no MBU; only timed decode forwards contribute."""
+    result = SimpleNamespace(
+        decode_target_forward_count=1,
+        decode_draft_forward_count=2,
+        decode_gpu_ms=4.0,
+        target_forward_count=99,
+        draft_forward_count=99,
+        step_gpu_ms=[1000.0],
+    )
+    assert run_ablation._spec_bandwidth_pct(result, 1000, 500, 1e-3) == pytest.approx(50.0)  # type: ignore[arg-type]
+    result.decode_gpu_ms = 0.0
+    assert run_ablation._spec_bandwidth_pct(result, 1000, 500, 1e-3) is None  # type: ignore[arg-type]
 
 
 def test_decode_rate_counts_only_outputs_from_decode_steps() -> None:
@@ -65,15 +94,15 @@ def test_full_perplexity_uses_partial_last_window(monkeypatch: pytest.MonkeyPatc
     oracle = SimpleNamespace(wikitext_tokens=torch.zeros(2051, dtype=torch.int64))
     seen = []
 
-    def score(
-        _engine: object, window: torch.Tensor, first: int, end: int, _ids: torch.Tensor
-    ) -> torch.Tensor:
+    def score(_engine: object, window: torch.Tensor, span: tuple[int, int]) -> torch.Tensor:
+        first, end = span
         seen.append((len(window), first, end))
-        return torch.zeros((end - first + 1, 2))
+        return torch.zeros((end - first, 2))
 
-    monkeypatch.setattr(run_ablation, "_score_slice", score)
-    assert run_ablation._ppl(None, oracle, quick=False) == pytest.approx(2.0)  # type: ignore[arg-type]
-    assert seen[-1] == (3, 0, 2)
+    monkeypatch.setattr(run_ablation, "_prefill_logits", score)
+    engine = SimpleNamespace(model_config=SimpleNamespace(vocab_size=2))
+    assert run_ablation._ppl(engine, oracle, quick=False) == pytest.approx(2.0)  # type: ignore[arg-type]
+    assert seen == [(2048, 0, 2047), (3, 0, 2)]
 
 
 def test_b8_b9_workload_metadata_matches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,11 +167,25 @@ def test_result_reports_separate_step_and_wall_throughput(monkeypatch: pytest.Mo
     )
     row = rows[0]
     assert row["decode_tok_s"] == pytest.approx(1000)
-    assert row["total_tok_s"] == pytest.approx(1.5)
+    assert row["total_tok_s"] == pytest.approx(65.5)
+    assert row["output_tok_s"] == pytest.approx(1.5)
+    assert row["e2e_p99_ms"] == pytest.approx(5.0)
+    assert row["first_to_last_p99_ms"] == pytest.approx(4.0)
     assert "compile_time_s" not in row
     assert "first_forward_ms=1250.000" in str(row["notes"])
     assert "max_seq_len=160" in str(row["notes"])
     assert row["sdpa_backend"] == "flash"
+
+
+def test_capacity_boundary_is_not_a_failed_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Capacity limits are recorded without claiming the correctness gate failed."""
+    rows = []
+    monkeypatch.setattr(run_ablation, "load_hardware", lambda _: SimpleNamespace(gpu_name="gpu"))
+    monkeypatch.setattr(run_ablation, "_driver_version", lambda: "driver")
+    monkeypatch.setattr(run_ablation, "write_result", lambda row, _: rows.append(row.to_dict()))
+    run_ablation._record_status("B9", EngineConfig.for_stage("B9"), {}, True, "capacity", "full")
+    assert rows[0]["status"] == "capacity"
+    assert "passed_gate" not in rows[0] and "total_tok_s" not in rows[0]
 
 
 def test_failed_gate_records_no_performance(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,6 +209,7 @@ def test_failed_gate_stops_each_track_without_timing(monkeypatch: pytest.MonkeyP
     failures: list[str] = []
     monkeypatch.setattr("sys.argv", ["run_ablation", "--all", "--quick"])
     monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
     monkeypatch.setattr(run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1]]))
     monkeypatch.setattr(run_ablation, "resolve_model_dir", lambda _: Path("snapshot"))
     monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
@@ -180,6 +224,73 @@ def test_failed_gate_stops_each_track_without_timing(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     assert run_ablation.main() == 1
     assert failures == ["A0", "B8"]
+
+
+def test_unsupported_fp8_is_a_result_not_a_failed_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unsupported FP8 probe records a boundary without running the engine."""
+    statuses = []
+    monkeypatch.setattr("sys.argv", ["run_ablation", "--stage", "A6c", "--quick"])
+    monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
+    monkeypatch.setattr(run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1]]))
+    monkeypatch.setattr(
+        run_ablation, "load_hardware", lambda _: SimpleNamespace(scaled_mm_supported=False)
+    )
+    monkeypatch.setattr(run_ablation, "resolve_model_dir", lambda _: Path("snapshot"))
+    monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
+    monkeypatch.setattr(
+        run_ablation, "_stage_runs", lambda *args: [([WorkloadRequest([1], 2)], {}, {})]
+    )
+    monkeypatch.setattr(
+        run_ablation, "run_matrix", lambda _: [SimpleNamespace(flags={}, cumulative=True)]
+    )
+    monkeypatch.setattr(run_ablation, "_record_status", lambda *args: statuses.append(args[4]))
+    assert run_ablation.main() == 0
+    assert statuses == ["unsupported"]
+
+
+def test_quality_is_reused_across_workload_only_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Changing prompt length does not rerun identical WikiText quality evaluation."""
+    evaluated = []
+    gate = GateReport(True, 90, 0, 0, "quality")
+
+    class Engine:
+        """Supply independent model objects while avoiding actual GPU work."""
+
+        def __init__(self, _config: object, _eos: object, **_kwargs: object) -> None:
+            self.model = object()
+
+        def generate(self, *_args: object, **_kwargs: object) -> object:
+            return SimpleNamespace()
+
+    monkeypatch.setattr("sys.argv", ["run_ablation", "--stage", "A6", "--quick"])
+    monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
+    monkeypatch.setattr(run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1]]))
+    monkeypatch.setattr(run_ablation, "resolve_model_dir", lambda _: Path("snapshot"))
+    monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
+    monkeypatch.setattr(run_ablation, "_baseline_ppl", lambda *args: 1.0)
+    monkeypatch.setattr(run_ablation, "LLMEngine", Engine)
+    monkeypatch.setattr(run_ablation, "_check_capacity", lambda *args: None)
+    monkeypatch.setattr(
+        run_ablation, "_lossy_gate", lambda *args: (evaluated.append(1) or gate, 1.0, 0.0)
+    )
+    monkeypatch.setattr(run_ablation, "_compare_generated", lambda _a, _b, value: value)
+    monkeypatch.setattr(run_ablation, "_record", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        run_ablation, "run_matrix", lambda _: [SimpleNamespace(flags={}, cumulative=True)]
+    )
+    monkeypatch.setattr(
+        run_ablation,
+        "_stage_runs",
+        lambda *args: [
+            ([WorkloadRequest([1] * 128, 32)], {}, {}),
+            ([WorkloadRequest([1] * 1024, 32)], {}, {}),
+        ],
+    )
+    assert run_ablation.main() == 0
+    assert evaluated == [1]
 
 
 def test_speculative_bf16_gate_uses_oracle_logits(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,6 +320,24 @@ def test_timed_configuration_rejects_large_margin_divergence() -> None:
         step_logits={0: torch.tensor([[3.9, 0.1]])},
     )
     assert not run_ablation._compare_generated(ref, other, gate).passed  # type: ignore[arg-type]
+
+
+def test_timed_gate_reports_near_ties_and_rejects_nonfinite_logits() -> None:
+    """A tolerated divergence is recorded and NaNs fail even with equal tokens."""
+    gate = GateReport(True, 100, 0, 0, "oracle")
+    ref = SimpleNamespace(
+        generations=[Generation(0, [0, 1], "length", 0, [])],
+        step_logits={0: torch.tensor([[1.0, 0.9], [0.0, 2.0]])},
+    )
+    actual = SimpleNamespace(
+        generations=[Generation(0, [1, 1], "length", 0, [])],
+        step_logits={0: torch.tensor([[0.8, 1.0], [0.0, 2.0]])},
+    )
+    report = run_ablation._compare_generated(ref, actual, gate)  # type: ignore[arg-type]
+    assert report.passed and report.exact_match_pct == 50 and report.near_ties == 1
+    actual.generations[0].token_ids[0] = 0
+    actual.step_logits[0][0, 0] = float("nan")
+    assert not run_ablation._compare_generated(ref, actual, gate).passed  # type: ignore[arg-type]
 
 
 def test_non_sdpa_failure_does_not_claim_sdpa_backend(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,10 +404,18 @@ def test_speculative_runs_share_weights_and_compare_identical_workloads(
         **_kwargs: object,
     ) -> object:
         records.append((stage, reqs, metadata, engine))
-        return SimpleNamespace(passed_gate=False, exact_match_pct=None, notes="baseline")
+        return SimpleNamespace(passed_gate=True, exact_match_pct=75.0, notes="baseline")
 
     monkeypatch.setattr("sys.argv", ["run_ablation", "--stage", "A12", "--quick"])
     monkeypatch.setattr(run_ablation, "gpu_lock", nullcontext)
+    monkeypatch.setattr(run_ablation, "_check_hardware", lambda _: None)
+    monkeypatch.setattr(run_ablation, "_check_capacity", lambda *args: None)
+    monkeypatch.setattr(run_ablation, "_baseline_ppl", lambda *args: 1.0)
+    monkeypatch.setattr(
+        run_ablation,
+        "_lossy_gate",
+        lambda *args: (GateReport(True, 75.0, 0, 0, "target"), 1.0, 0.0),
+    )
     monkeypatch.setattr(run_ablation, "load_oracle", lambda _: SimpleNamespace(prompts=[[1] * 200]))
     monkeypatch.setattr(run_ablation, "resolve_model_dir", snapshot)
     monkeypatch.setattr(run_ablation, "load_tokenizer", lambda _: None)
@@ -298,14 +435,73 @@ def test_speculative_runs_share_weights_and_compare_identical_workloads(
 
     assert run_ablation.main() == 0
     assert [row[0] for row in records] == ["A6p", "A12"]
-    assert all(row[1] is requests and row[2] == variant for row in records)
+    assert all(row[1] is requests for row in records)
+    assert records[0][2] == variant
+    assert records[1][2]["spec_agreement_pct"] == 100
     assert len(snapshots) == 2 and len(set(snapshots)) == 2
     assert engines[1][1]["model"] is model
     assert all(kwargs["model"] is model for _, kwargs in decoders)
     assert all(kwargs["draft_model"] is draft for _, kwargs in decoders[1:])
-    assert engines[0][0].max_seq_len == 264  # type: ignore[attr-defined]
+    assert engines[0][0].max_seq_len == 2048  # type: ignore[attr-defined]
     assert engines[1][0].max_seq_len == 160  # type: ignore[attr-defined]
     assert len(written) == 1 and written[0].passed_gate  # type: ignore[attr-defined]
+    assert written[0].exact_match_pct == 75.0  # type: ignore[attr-defined]
+
+
+def test_hardware_mismatch_refuses_measurement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A record from another device cannot label the active GPU's measurements."""
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "actual")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=8)
+    )
+    monkeypatch.setattr(
+        run_ablation,
+        "load_hardware",
+        lambda _: SimpleNamespace(gpu_name="other", gpu_memory_bytes=8),
+    )
+    with pytest.raises(ValueError, match="--refresh-hardware"):
+        run_ablation._check_hardware(False)
+
+
+def test_batched_gate_detects_one_wrong_sequence() -> None:
+    """An incorrect batch row must fail even when the first three rows match."""
+    gate = GateReport(True, 100, 0, 0, "oracle")
+    refs = [Generation(i, [0], "length", 0, []) for i in range(4)]
+    actual = [*refs[:3], Generation(3, [1], "length", 0, [])]
+    ref = SimpleNamespace(
+        generations=refs, step_logits={i: torch.tensor([[4.0, 0.0]]) for i in range(4)}
+    )
+    out = SimpleNamespace(
+        generations=actual, step_logits={i: torch.tensor([[3.9, 0.1]]) for i in range(4)}
+    )
+    report = run_ablation._compare_generated(ref, out, gate)  # type: ignore[arg-type]
+    assert not report.passed and report.exact_match_pct == 75
+
+
+def test_timed_batch_is_checked_against_single_requests() -> None:
+    """A wrong batched row cannot pass merely because single requests work."""
+
+    class Engine:
+        """Produce a clear-margin error only when four requests run together."""
+
+        config = replace(EngineConfig.for_stage("B10"), max_batch_size=4)
+
+        def generate(
+            self, prompts: list[list[int]], _params: object, **_kwargs: object
+        ) -> RunResult:
+            generations = [
+                Generation(i, [1 if len(prompts) == 4 and i == 3 else 0], "length", 0, [])
+                for i in range(len(prompts))
+            ]
+            logits = {i: torch.tensor([[3.9, 0.1]]) for i in range(len(prompts))}
+            return RunResult(
+                generations, [], [], 0, KvStats(0, 0, 0, 0, None), 0, step_logits=logits
+            )
+
+    requests = [WorkloadRequest([index], 1) for index in range(4)]
+    report = run_ablation._batch_timed_gate(Engine(), requests, GateReport(True, 100, 0, 0, "ok"))  # type: ignore[arg-type]
+    assert not report.passed and report.exact_match_pct == 75.0
 
 
 def test_profiler_captures_draft_and_target_after_prefill() -> None:

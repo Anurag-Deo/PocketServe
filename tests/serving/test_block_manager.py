@@ -6,6 +6,21 @@ import nano_infer.serving.block_manager as block_manager
 from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
 
 
+def test_live_tokens_count_computed_physical_slots_only() -> None:
+    """Uncomputed prompts and inactive retained blocks are not live KV."""
+    manager = BlockManager(6, 2, prefix_cache=True)
+    manager.allocate(1, [1, 2, 3, 4, 5])
+    assert manager.live_tokens() == 0
+    manager.mark_computed(1, 2)
+    assert manager.live_tokens() == 2
+    manager.allocate(2, [1, 2, 7, 8])
+    assert manager.live_tokens() == 2
+    manager.mark_computed(2, 3)
+    assert manager.live_tokens() == 3
+    assert manager.live_tokens([2]) == 3
+    assert manager.live_tokens([1]) == 2
+
+
 def test_computed_prefix_only_counts_contiguous_reused_computed_blocks() -> None:
     manager = BlockManager(400, 16, prefix_cache=True)
     shared = list(range(1500))
@@ -88,6 +103,7 @@ def test_out_of_blocks_raises() -> None:
 def test_truncate_releases_trailing_blocks() -> None:
     manager = BlockManager(4, 16)
     table = manager.allocate(1, list(range(40)))
+    manager.mark_computed(1, 40)
     assert manager.truncate(1, 16) == table[:1]
     assert manager.num_free_blocks == 3
     assert manager.live_tokens() == 16
@@ -154,6 +170,7 @@ def test_eviction_reuses_least_recently_freed_block() -> None:
 def test_wasted_pct() -> None:
     manager = BlockManager(3, 16)
     manager.allocate(1, list(range(33)))
+    manager.mark_computed(1, 33)
     assert manager.allocated_slots() == 48
     assert manager.live_tokens() == 33
     assert (
@@ -178,6 +195,7 @@ def test_unknown_sequence_id_raises() -> None:
 def test_append_out_of_blocks_preserves_existing_sequence() -> None:
     manager = BlockManager(2, 4)
     table = manager.allocate(1, [1, 2, 3])
+    manager.mark_computed(1, 3)
     with pytest.raises(OutOfBlocksError):
         manager.append_tokens(1, list(range(6)))
     assert manager.block_table(1) == table
@@ -207,6 +225,7 @@ def test_shared_slots_are_counted_once() -> None:
     manager.allocate(1, [1, 2, 3, 4, 5])
     manager.mark_computed(1, 5)
     manager.allocate(2, [1, 2, 3, 4, 6])
+    manager.mark_computed(2, 5)
     assert manager.allocated_slots() == 12
     assert manager.live_tokens() == 6
 

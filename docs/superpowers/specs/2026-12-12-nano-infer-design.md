@@ -231,7 +231,10 @@ If `torch.compile` matches or beats one of these kernels, the result is reported
 - `ttft_ms`: time from request arrival to the first generated token.
 - `tpot_ms`: time per output token after the first, per request; reported as median and 99th percentile.
 - `itl_ms`: time between two consecutive tokens of one request; used for the chunked prefill plot.
-- `decode_tok_s`, `total_tok_s`: generated tokens per second, and all processed tokens (prompt plus generated) per second.
+- `decode_tok_s`: generated tokens per second over decode steps only.
+- `total_tok_s`: all processed tokens (prompt plus generated) per second over the workload's wall time.
+- `output_tok_s`: generated tokens per second over the workload's wall time, including queueing and prefill.
+- `e2e_p99_ms`: 99th percentile of arrival-to-completion latency (TTFT plus the inter-token gaps); `first_to_last_p99_ms` excludes TTFT and queueing.
 - `mbu_pct`: bytes of weight data read per generated token, times `decode_tok_s`, divided by the measured bandwidth in `results/hardware.json`.
 - `cpu_sched_ms`: the host time defined in 8.1, median and 99th percentile per step.
 - `exact_match_pct`: share of the 8 x 64 oracle tokens reproduced.

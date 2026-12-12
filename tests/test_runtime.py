@@ -72,6 +72,9 @@ def test_result_line_omits_empty_fields() -> None:
     result = _line("A").to_dict()
     assert "prompt_len" not in result
     assert "e2e_p99_ms" not in result
+    assert "output_tok_s" not in result
+    assert "first_to_last_p99_ms" not in result
+    assert "passed_gate" not in result
     assert result["throttled"] is False
     assert result["notes"] == ""
 
@@ -97,10 +100,30 @@ def test_result_round_trip_with_engine_config(tmp_path: Path) -> None:
     line = _line("B")
     line.config_flags = asdict(EngineConfig(triton_fusions=frozenset({"swiglu", "rmsnorm"})))
     line.e2e_p99_ms = 23.5
+    line.first_to_last_p99_ms = 15.0
+    line.output_tok_s = 42.0
+    line.itl_timeline_ms = [(81, 3.5)]
+    line.arrival_step = 80
+    line.wikitext_ppl_scope = "full_stream"
+    line.passed_gate = False
     path = write_result(line, tmp_path)
     data = json.loads(path.read_text())
     assert data["config_flags"]["triton_fusions"] == ["rmsnorm", "swiglu"]
     assert data["e2e_p99_ms"] == 23.5
+    assert data["first_to_last_p99_ms"] == 15.0
+    assert data["output_tok_s"] == 42.0
+    assert data["itl_timeline_ms"] == [[81, 3.5]]
+    assert data["arrival_step"] == 80
+    assert data["wikitext_ppl_scope"] == "full_stream"
+    assert data["passed_gate"] is False
+
+
+def test_result_status_and_unevaluated_gate() -> None:
+    line = _line("B")
+    line.status = "capacity"
+    result = line.to_dict()
+    assert result["status"] == "capacity"
+    assert "passed_gate" not in result
 
 
 def _can_take_lock_now(path: Path) -> bool:

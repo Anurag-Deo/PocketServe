@@ -2,21 +2,19 @@
 
 import argparse
 import json
+import math
+import statistics
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
 from nano_infer.hub import load_tokenizer, resolve_model_dir
 from nano_infer.runtime import ResultLine, new_run_id, write_result
 
-if __package__:
-    from benchmarks.workloads import (
-        WorkloadRequest,
-        speculative_domain,
-        track_a_prompt,
-        variable_mix,
-    )
-else:
-    from workloads import WorkloadRequest, speculative_domain, track_a_prompt, variable_mix
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from benchmarks.workloads import WorkloadRequest, speculative_domain, track_a_prompt, variable_mix
 
 
 def _export(stage: str) -> None:
@@ -100,6 +98,22 @@ def _convert(
     temperatures = {request.get("temperature") for request in data["per_request"]}
     if len(temperatures) == 1 and None not in temperatures:
         variant["temperature"] = next(iter(temperatures))
+    timed = [
+        r
+        for r in data["per_request"]
+        if r.get("ttft_ms") is not None and r.get("per_token_times_ms") is not None
+    ]
+    gaps = [gap for r in timed for gap in r["per_token_times_ms"]]
+    tpots = [statistics.mean(r["per_token_times_ms"]) for r in timed if r["per_token_times_ms"]]
+
+    def percentile(values: list[float], p: float) -> float | None:
+        if not values:
+            return None
+        values = sorted(values)
+        rank = (len(values) - 1) * p
+        low = math.floor(rank)
+        return values[low] + (values[math.ceil(rank)] - values[low]) * (rank - low)
+
     return ResultLine(
         stage_id="REF-vllm",
         track=track,
@@ -120,9 +134,19 @@ def _convert(
         num_requests=data["num_requests"],
         prompt_len=next(iter(prompt_lengths)) if len(prompt_lengths) == 1 else None,
         gen_len=next(iter(generation_lengths)) if len(generation_lengths) == 1 else None,
-        total_tok_s=data["output_tok_s"],
+        ttft_ms=percentile([r["ttft_ms"] for r in timed], 0.5),
+        e2e_p99_ms=percentile([r["ttft_ms"] + sum(r["per_token_times_ms"]) for r in timed], 0.99),
+        first_to_last_p99_ms=percentile([sum(r["per_token_times_ms"]) for r in timed], 0.99),
+        tpot_p50_ms=percentile(tpots, 0.5),
+        tpot_p99_ms=percentile(tpots, 0.99),
+        itl_p99_ms=percentile(gaps, 0.99),
+        output_tok_s=data["output_tok_s"],
+        total_tok_s=(
+            data["total_generated_tokens"] + sum(r["prompt_len"] for r in data["per_request"])
+        )
+        / data["wall_time_s"],
         variant=variant,
-        notes=data["notes"] + "; vLLM CompletionOutput does not expose first-token time",
+        notes=data["notes"],
     )
 
 

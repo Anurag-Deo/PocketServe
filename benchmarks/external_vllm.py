@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, flock
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -114,27 +115,53 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
         raise RuntimeError("vLLM could not clear the warmup prefix cache")
     per_request: list[dict[str, Any]] = []
 
-    def record(output: Any, request: _Request, wall_time_s: float | None) -> None:
-        per_request.append(
-            {
-                "generated_tokens": len(output.outputs[0].token_ids),
-                "prompt_len": len(request["prompt_ids"]),
-                "max_new_tokens": request["max_new_tokens"],
-                "temperature": request["temperature"],
-                "wall_time_s": wall_time_s,
-                "ttft_ms": None,
-                "per_token_times_ms": None,
-            }
-        )
+    def record(
+        output: Any,
+        request: _Request,
+        wall_time_s: float | None,
+        token_times: list[float] | None = None,
+        arrival_time: float | None = None,
+    ) -> None:
+        row: dict[str, Any] = {
+            "generated_tokens": len(output.outputs[0].token_ids),
+            "prompt_len": len(request["prompt_ids"]),
+            "max_new_tokens": request["max_new_tokens"],
+            "temperature": request["temperature"],
+            "wall_time_s": wall_time_s,
+        }
+        if token_times and arrival_time is not None:
+            row.update(
+                arrival_time_s=arrival_time,
+                token_times_s=[arrival_time + stamp for stamp in token_times],
+                ttft_ms=token_times[0] * 1000,
+                per_token_times_ms=[1000 * (b - a) for a, b in pairwise(token_times)],
+            )
+        per_request.append(row)
 
     timestamp = datetime.now(UTC).isoformat()
     start = time.perf_counter()
     if args.per_sequence:
         for prompt, sampling, request in zip(prompts, params, requests, strict=True):
             request_start = time.perf_counter()
-            output = llm.generate([prompt], [sampling], use_tqdm=False)[0]
-            elapsed = time.perf_counter() - request_start
-            record(output, request, elapsed)
+            if args.streaming:
+                engine = llm.llm_engine
+                engine.add_request("benchmark", prompt, sampling)
+                token_times: list[float] = []
+                output = None
+                while engine.has_unfinished_requests():
+                    for current in engine.step():
+                        stamp = time.perf_counter() - request_start
+                        count = len(current.outputs[0].token_ids)
+                        token_times.extend([stamp] * (count - len(token_times)))
+                        output = current
+                if output is None:
+                    raise RuntimeError("vLLM produced no output for the streaming request")
+                elapsed = time.perf_counter() - request_start
+                record(output, request, elapsed, token_times, request_start)
+            else:
+                output = llm.generate([prompt], [sampling], use_tqdm=False)[0]
+                elapsed = time.perf_counter() - request_start
+                record(output, request, elapsed)
     else:
         outputs = llm.generate(prompts, params, use_tqdm=False)
         batch_elapsed = time.perf_counter() - start
@@ -161,15 +188,18 @@ def _run(args: argparse.Namespace, requests: list[_Request]) -> dict[str, Any]:
         "total_generated_tokens": generated,
         "wall_time_s": elapsed,
         "output_tok_s": generated / elapsed,
-        "ttft_ms": None,
+        "total_tok_s": (generated + sum(len(r["prompt_ids"]) for r in requests)) / elapsed,
         "per_request": per_request,
         "notes": (
             "Output throughput includes prefill and generate-call overhead. "
             "A warmup of up to 10 tokens precedes measurement and its prefix cache is cleared; "
             "EOS is ignored to match the ablation runner. "
-            "vLLM CompletionOutput does not expose first-token or per-token timestamps; "
-            "TTFT and per-token timings are unavailable. "
-            "Per-request wall times are available only for individual calls."
+            + (
+                "Per-sequence streaming uses monotonic arrival and token timestamps at the "
+                "engine step boundary; tokens emitted in one step share a timestamp."
+                if args.streaming
+                else "TTFT and inter-token timings require --per-sequence --streaming."
+            )
         ),
     }
 
@@ -185,12 +215,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.80)
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--per-sequence", action="store_true")
+    parser.add_argument(
+        "--streaming", action="store_true", help="measure token timing via vLLM engine steps"
+    )
     parser.add_argument("--concurrency", type=int, help="vLLM maximum number of sequences")
     args = parser.parse_args(argv)
     if not 0 < args.gpu_memory_utilization <= 1:
         parser.error("--gpu-memory-utilization must be in (0, 1]")
     if args.concurrency is not None and args.concurrency < 1:
         parser.error("--concurrency must be positive")
+    if args.streaming and not args.per_sequence:
+        parser.error("--streaming requires --per-sequence")
     if args.per_sequence and args.concurrency not in (None, 1):
         parser.error("--per-sequence cannot be combined with concurrency greater than 1")
     try:

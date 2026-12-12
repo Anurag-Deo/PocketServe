@@ -29,6 +29,7 @@ def _decode_partials(
     BS: tl.constexpr,
     TABLE_STRIDE_0: tl.constexpr,
     TABLE_STRIDE_1: tl.constexpr,
+    LENGTH_STRIDE: tl.constexpr,
     SPLITS: tl.constexpr,
     CHUNK: tl.constexpr,
     BD: tl.constexpr,
@@ -38,7 +39,7 @@ def _decode_partials(
     split = tl.program_id(2)
     dim = tl.arange(0, BD)
     pos = split * CHUNK + tl.arange(0, CHUNK)
-    length = tl.load(lengths + seq)
+    length = tl.load(lengths + seq * LENGTH_STRIDE)
     valid = pos < length
     block = tl.load(
         tables + seq * TABLE_STRIDE_0 + (pos // BS) * TABLE_STRIDE_1, mask=valid, other=0
@@ -169,6 +170,7 @@ def paged_decode_attention(
         block_size,
         block_tables.stride(0),
         block_tables.stride(1),
+        seq_lens.stride(0),
         splits,
         chunk,
         triton.next_power_of_2(dim),

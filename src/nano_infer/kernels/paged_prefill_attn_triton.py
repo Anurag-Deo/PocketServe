@@ -29,6 +29,8 @@ def _prefill_kernel(
     BS: tl.constexpr,
     TABLE_STRIDE_0: tl.constexpr,
     TABLE_STRIDE_1: tl.constexpr,
+    PAST_STRIDE: tl.constexpr,
+    CU_STRIDE: tl.constexpr,
     NUM_SEQS: tl.constexpr,
     BD: tl.constexpr,
     BK: tl.constexpr,
@@ -39,14 +41,14 @@ def _prefill_kernel(
     hi = NUM_SEQS
     while lo < hi:
         mid = (lo + hi) // 2
-        end = tl.load(cu_seqlens + mid + 1)
+        end = tl.load(cu_seqlens + (mid + 1) * CU_STRIDE)
         if end <= query_index:
             lo = mid + 1
         else:
             hi = mid
     seq = lo
-    start = tl.load(cu_seqlens + seq)
-    past = tl.load(past_lens + seq)
+    start = tl.load(cu_seqlens + seq * CU_STRIDE)
+    past = tl.load(past_lens + seq * PAST_STRIDE)
     limit = past + query_index - start + 1
     dim = tl.arange(0, BD)
     query = tl.load(q + query_index * QS0 + head * QS1 + dim * QS2, dim < D, 0).to(tl.float32)
@@ -137,6 +139,8 @@ def paged_prefill_attention(
             block_size,
             block_tables.stride(0),
             block_tables.stride(1),
+            past_lens.stride(0),
+            cu_seqlens.stride(0),
             block_tables.shape[0],
             triton.next_power_of_2(dim),
             32,

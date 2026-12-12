@@ -8,7 +8,6 @@ import sys
 import time
 from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,9 +17,9 @@ import triton
 import yaml
 from torch import Tensor
 
-from nano_infer.config import EngineConfig
+from nano_infer.config import EngineConfig, ModelConfig
 from nano_infer.eval.correctness import GateReport, Oracle, check_lossless, load_oracle
-from nano_infer.eval.quality import check_lossy, kl_divergence, perplexity
+from nano_infer.eval.quality import check_lossy, kl_divergence
 from nano_infer.hub import load_tokenizer, resolve_model_dir
 from nano_infer.model.attention import AttentionPlan
 from nano_infer.model.kv_cache import StaticKVCache
@@ -35,32 +34,23 @@ from nano_infer.runtime import (
     sample_gpu,
     write_result,
 )
-from nano_infer.serving.block_manager import BlockManager
+from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
 from nano_infer.serving.engine import LLMEngine, RunResult
 from nano_infer.serving.sampling import SamplingParams
 from nano_infer.serving.speculative import SpecResult, SpeculativeDecoder
 
-if __package__:
-    from benchmarks.stages import STAGES, run_matrix
-    from benchmarks.workloads import (
-        WorkloadRequest,
-        interruption,
-        shared_prefix_mix,
-        speculative_domain,
-        track_a_prompt,
-        variable_mix,
-    )
-else:
+if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from stages import STAGES, run_matrix
-    from workloads import (
-        WorkloadRequest,
-        interruption,
-        shared_prefix_mix,
-        speculative_domain,
-        track_a_prompt,
-        variable_mix,
-    )
+
+from benchmarks.stages import STAGES, run_matrix
+from benchmarks.workloads import (
+    WorkloadRequest,
+    interruption,
+    shared_prefix_mix,
+    speculative_domain,
+    track_a_prompt,
+    variable_mix,
+)
 
 RESULTS = Path("results")
 MIB = 1024 * 1024
@@ -138,31 +128,23 @@ def _prefill_logits(
     return engine.model(ids, positions, plan, engine.cache)
 
 
-def _score_slice(engine: LLMEngine, window: Tensor, first: int, end: int, _ids: Tensor) -> Tensor:
-    return _prefill_logits(engine, window, (first, end + 1))
-
-
 def _ppl(engine: LLMEngine, oracle: Oracle, quick: bool = True) -> float:
     tokens = oracle.wikitext_tokens[: 32 * 2048] if quick else oracle.wikitext_tokens
     if quick and tokens.numel() < 32 * 2048:
         raise ValueError("oracle WikiText tokens contain fewer than 32 complete windows")
     total_nll = 0.0
     total_predictions = 0
+    rows = max(1, (512 * MIB) // (4 * engine.model_config.vocab_size))
     for start in range(0, tokens.numel(), 2048):
         window = tokens[start : start + 2048]
-        for first in range(0, window.numel() - 1, 256):
-            end = min(first + 256, window.numel() - 1)
-            # The scorer sees the full context but projects only this slice.
-            # perplexity ignores its last output row, so include that row too.
-            segment = window[first : end + 1]
-            value = perplexity(
-                partial(_score_slice, engine, window, first, end),
-                segment,
-                window=segment.numel(),
-            )
-            count = end - first
-            total_nll += math.log(value) * count
-            total_predictions += count
+        for first in range(0, window.numel() - 1, rows):
+            end = min(first + rows, window.numel() - 1)
+            logits = _prefill_logits(engine, window, (first, end))
+            targets = window[first + 1 : end + 1].to(logits.device)
+            total_nll += torch.nn.functional.cross_entropy(logits, targets, reduction="sum").item()
+            total_predictions += end - first
+    if not total_predictions:
+        raise ValueError("at least two tokens must be predicted in a window")
     return math.exp(total_nll / total_predictions)
 
 
@@ -273,6 +255,21 @@ def _model_bandwidth_pct(
     )
 
 
+def _spec_bandwidth_pct(
+    result: SpecResult, target_bytes: int, draft_bytes: int, bandwidth_gbs: float
+) -> float | None:
+    if result.decode_gpu_ms <= 0:
+        return None
+    return (
+        100
+        * (
+            target_bytes * result.decode_target_forward_count
+            + draft_bytes * result.decode_draft_forward_count
+        )
+        / (result.decode_gpu_ms / 1000 * bandwidth_gbs * 1e9)
+    )
+
+
 def _weight_bytes_read(model: Qwen3Model) -> int:
     """Count packed reads and the unpacked matrix read by naive INT4 matmul."""
     total = model.bytes_per_decode_token()
@@ -286,28 +283,144 @@ def _weight_bytes_read(model: Qwen3Model) -> int:
 def _compare_generated(
     reference: RunResult, actual: RunResult | SpecResult, gate: GateReport
 ) -> GateReport:
-    """Check the timed configuration on a workload prompt, allowing measured near ties."""
-    expected = reference.generations[0].token_ids
-    observed = actual.generations[0].token_ids
-    if len(expected) != len(observed):
-        return replace(
-            gate, passed=False, detail=gate.detail + "; timed workload output length differs"
-        )
-    ref_logits = reference.step_logits[reference.generations[0].request_id]
-    actual_logits = actual.step_logits[actual.generations[0].request_id]
-    for index, (left, right) in enumerate(zip(expected, observed, strict=True)):
-        if left != right:
-            noise = (ref_logits[: index + 1] - actual_logits[: index + 1]).abs().max().item()
-            top = ref_logits[index].topk(2).values
+    """Compare each timed sequence with its reference under the oracle margin rule."""
+    refs = sorted(reference.generations, key=lambda g: g.request_id)
+    outputs = sorted(actual.generations, key=lambda g: g.request_id)
+    if len(refs) != len(outputs):
+        return replace(gate, passed=False, detail=gate.detail + "; timed request count differs")
+    matches = total = near_ties = 0
+    max_diff = 0.0
+    failures = 0
+    for ref, output in zip(refs, outputs, strict=True):
+        expected, observed = ref.token_ids, output.token_ids
+        if len(expected) != len(observed):
+            return replace(gate, passed=False, detail=gate.detail + "; timed output length differs")
+        left, right = reference.step_logits[ref.request_id], actual.step_logits[output.request_id]
+        if left.shape != right.shape or not bool(
+            torch.isfinite(left).all() and torch.isfinite(right).all()
+        ):
+            return replace(
+                gate, passed=False, detail=gate.detail + "; non-finite or mismatched timed logits"
+            )
+        differences = (left.float() - right.float()).abs()
+        if not bool(torch.isfinite(differences).all()):
+            return replace(
+                gate, passed=False, detail=gate.detail + "; non-finite timed logit difference"
+            )
+        if differences.numel():
+            max_diff = max(max_diff, differences.max().item())
+        mismatches = [i for i, (a, b) in enumerate(zip(expected, observed, strict=True)) if a != b]
+        total += len(expected)
+        matches += len(expected) - len(mismatches)
+        if mismatches:
+            index = mismatches[0]
+            top = left[index].topk(2).values
             margin = (top[0] - top[1]).item()
-            if noise < margin:
-                return replace(
-                    gate,
-                    passed=False,
-                    detail=gate.detail + "; timed workload diverged outside logit noise",
-                )
-            break
-    return gate
+            top_ids = left[: index + 1].topk(min(16, left.shape[-1]), dim=-1).indices
+            noise = differences[: index + 1].gather(-1, top_ids).max().item()
+            if noise > margin:
+                near_ties += 1
+            else:
+                failures += 1
+    pct = 100 * matches / total if total else 0.0
+    return replace(
+        gate,
+        passed=gate.passed and failures == 0,
+        exact_match_pct=pct,
+        max_logit_diff=max(gate.max_logit_diff, max_diff),
+        near_ties=near_ties,
+        detail=gate.detail
+        + f"; timed path: {pct:.4g}% matched, {near_ties} near ties, {failures} divergences",
+    )
+
+
+def _check_hardware(refresh: bool) -> None:
+    """Refuse to attribute measurements to a different or unidentified GPU."""
+    name = torch.cuda.get_device_name()
+    memory = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    if refresh:
+        from benchmarks.hardware_roofline import measure_hardware
+
+        config = ModelConfig.from_pretrained(resolve_model_dir("Qwen/Qwen3-1.7B"))
+        hardware = measure_hardware(config)
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        (RESULTS / "hardware.json").write_text(
+            json.dumps(asdict(hardware), indent=2) + "\n", encoding="utf-8"
+        )
+    hardware = load_hardware(RESULTS)
+    if hardware.gpu_name != name or hardware.gpu_memory_bytes != memory:
+        raise ValueError(
+            "active GPU name or memory differs from hardware.json; "
+            "use --refresh-hardware to measure this device"
+        )
+
+
+def _record_status(
+    stage_id: str,
+    config: EngineConfig,
+    variant: dict[str, Any],
+    cumulative: bool,
+    status: Literal["capacity", "unsupported"],
+    detail: str,
+) -> None:
+    hardware = load_hardware(RESULTS)
+    write_result(
+        ResultLine(
+            stage_id=stage_id,
+            track=STAGES[stage_id].track,
+            config_flags=asdict(config),
+            cumulative=cumulative,
+            run_id=new_run_id(),
+            timestamp=datetime.now(UTC).isoformat(),
+            gpu_name=hardware.gpu_name,
+            driver_version=_driver_version(),
+            torch_version=str(torch.__version__),
+            triton_version=triton.__version__,
+            variant=variant,
+            status=status,
+            notes=detail,
+        ),
+        RESULTS,
+    )
+
+
+def _check_capacity(engine: Any, requests: list[WorkloadRequest], config: EngineConfig) -> None:
+    cache = engine.target_cache if config.spec_decode else engine.cache
+    if isinstance(cache, PagedKVCache):
+        needed = max(
+            math.ceil((len(r.prompt_token_ids) + r.max_new_tokens - 1) / config.block_size)
+            for r in requests
+        )
+        if needed > cache.num_blocks:
+            raise OutOfBlocksError(f"request needs {needed} KV blocks; pool has {cache.num_blocks}")
+
+
+def _batch_timed_gate(
+    engine: LLMEngine, requests: list[WorkloadRequest], gate: GateReport
+) -> GateReport:
+    """Compare batched execution against independent runs of the timed engine."""
+    sample = requests[:4]
+    prompts = [r.prompt_token_ids for r in sample]
+    params = [SamplingParams(max_new_tokens=min(64, r.max_new_tokens)) for r in sample]
+    references = []
+    for prompt, param in zip(prompts, params, strict=True):
+        if engine.config.prefix_cache:
+            assert isinstance(engine.cache, PagedKVCache)
+            engine.blocks = BlockManager(engine.cache.num_blocks, engine.config.block_size, True)
+        references.append(engine.generate([prompt], param, return_logits=True))
+    if engine.config.prefix_cache:
+        assert isinstance(engine.cache, PagedKVCache)
+        engine.blocks = BlockManager(engine.cache.num_blocks, engine.config.block_size, True)
+    generations = [
+        replace(result.generations[0], request_id=i) for i, result in enumerate(references)
+    ]
+    logits = {
+        i: result.step_logits[result.generations[0].request_id]
+        for i, result in enumerate(references)
+    }
+    reference = replace(references[0], generations=generations, step_logits=logits)
+    actual = engine.generate(prompts, params, return_logits=True)
+    return _compare_generated(reference, actual, gate)
 
 
 def _record_failure(
@@ -333,8 +446,10 @@ def _record_failure(
         triton_version=triton.__version__,
         sdpa_backend=hardware.sdpa_decode_kernel if config.attn_backend == "sdpa" else None,
         variant=variant,
+        status="gate_failed",
         passed_gate=False,
         exact_match_pct=gate.exact_match_pct,
+        near_ties=gate.near_ties,
         wikitext_ppl=ppl,
         kl_to_oracle=kl,
         notes=gate.detail,
@@ -343,12 +458,12 @@ def _record_failure(
     print(f"{stage_id}: FAIL {gate.detail}", flush=True)
 
 
-def _timeline(result: RunResult) -> list[float]:
+def _timeline(result: RunResult) -> list[tuple[int, float]]:
     steps: dict[int, list[float]] = {}
     for generation in result.generations[:8]:
         for step, gap in zip(generation.token_steps[1:], generation.itl_ms, strict=True):
             steps.setdefault(step, []).append(gap)
-    return [statistics.median(steps[step]) for step in sorted(steps)]
+    return [(step, statistics.median(steps[step])) for step in sorted(steps)]
 
 
 def _paged_cache_bytes(cache: PagedKVCache, block_size: int) -> tuple[int, int]:
@@ -484,7 +599,8 @@ def _record(
     notes += (
         "; arrival policy: all at step zero" if not timeline else "; long prompt arrives at step 80"
     )
-    e2e = _percentile([sum(g.itl_ms) for g in generations], 0.99)
+    first_to_last = _percentile([sum(g.itl_ms) for g in generations], 0.99)
+    e2e = _percentile([g.ttft_ms + sum(g.itl_ms) for g in generations], 0.99)
     line = ResultLine(
         stage_id=stage_id,
         track=STAGES[stage_id].track,
@@ -501,19 +617,15 @@ def _record(
         gen_len=requests[0].max_new_tokens if STAGES[stage_id].track == "A" else None,
         batch_size=config.max_batch_size,
         num_requests=len(requests),
-        ttft_ms=(
-            result.step_gpu_ms[0]
-            if config.kv_cache == "none"
-            else sum(result.prefill_step_gpu_ms)
-            if STAGES[stage_id].track == "A" and decoder is None and len(requests) == 1
-            else _percentile([g.ttft_ms for g in generations], 0.5)
-        ),
+        ttft_ms=_percentile([g.ttft_ms for g in generations], 0.5),
         e2e_p99_ms=e2e,
+        first_to_last_p99_ms=first_to_last,
         tpot_p50_ms=_percentile(tpots, 0.5),
         tpot_p99_ms=_percentile(tpots, 0.99),
         itl_p99_ms=_percentile(gaps, 0.99),
         decode_tok_s=decode_rate,
-        total_tok_s=total_tokens / elapsed,
+        output_tok_s=total_tokens / elapsed,
+        total_tok_s=(total_tokens + sum(len(r.prompt_token_ids) for r in requests)) / elapsed,
         mbu_pct=(
             _model_bandwidth_pct(
                 _weight_bytes_read(engine.model),
@@ -521,15 +633,11 @@ def _record(
                 hardware.copy_bandwidth_gbs,
             )
             if decoder is None
-            else (
-                100
-                * (
-                    _weight_bytes_read(engine.model) * result.target_forward_count
-                    + _weight_bytes_read(engine.draft_model) * result.draft_forward_count
-                )
-                / (sum(result.step_gpu_ms) / 1000 * hardware.copy_bandwidth_gbs * 1e9)
-                if sum(result.step_gpu_ms) > 0
-                else None
+            else _spec_bandwidth_pct(
+                result,
+                _weight_bytes_read(engine.model),
+                _weight_bytes_read(engine.draft_model),
+                hardware.copy_bandwidth_gbs,
             )
         ),
         peak_vram_mb=result.peak_memory_bytes / MIB,
@@ -549,13 +657,18 @@ def _record(
         gpu_power_w=(before.power_w + after.power_w) / 2,
         gpu_temp_c=max(before.temp_c, after.temp_c),
         wikitext_ppl=ppl,
+        wikitext_ppl_scope=("quick_32_windows" if quick else "full_stream")
+        if ppl is not None
+        else None,
         kl_to_oracle=kl,
         exact_match_pct=gate.exact_match_pct if gate is not None else None,
+        near_ties=gate.near_ties if gate is not None else None,
         prefix_cache_hit_pct=result.kv.cache_hit_pct,
         num_kv_blocks=result.kv.num_blocks,
         pool_free_vram_mb=engine.pool_free_vram_mb,
         variant=variant,
         itl_timeline_ms=_timeline(result) if timeline else None,
+        arrival_step=80 if timeline else None,
         passed_gate=gate.passed if gate is not None else False,
         notes=notes,
         spec_acceptance_rate=(
@@ -684,6 +797,11 @@ def main() -> int:
     parser.add_argument("--set", dest="overrides", nargs="+", action="extend", default=[])
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument(
+        "--refresh-hardware",
+        action="store_true",
+        help="measure and replace hardware.json for the active GPU",
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -693,9 +811,14 @@ def main() -> int:
         parser.error(str(exc))
     failed_tracks: set[str] = set()
     with gpu_lock():
+        try:
+            _check_hardware(args.refresh_hardware)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         oracle = load_oracle(RESULTS)
         snapshots: dict[str, Path] = {}
         baselines: dict[str, float] = {}
+        quality_cache: dict[EngineConfig, tuple[GateReport, float, float]] = {}
         for stage_id in STAGES if args.all else [args.stage]:
             stage = STAGES[stage_id]
             if stage.track in failed_tracks:
@@ -734,10 +857,23 @@ def main() -> int:
                             * config.block_size
                         )
                     kind = _gate_kind(config)
+                    if config.quant == "fp8" and not load_hardware(RESULTS).scaled_mm_supported:
+                        _record_status(
+                            stage_id,
+                            config,
+                            variant,
+                            matrix.cumulative,
+                            "unsupported",
+                            "FP8 scaled matrix multiplication is unsupported for the engine's "
+                            "decode or prefill shape",
+                        )
+                        continue
                     gate_len = max(
                         config.max_seq_len,
                         max(map(len, oracle.prompts)) + 64,
-                        2048 if kind == "lossy" else 0,
+                        2048
+                        if kind == "lossy" or (kind == "speculative" and config.quant != "bf16")
+                        else 0,
                     )
                     gate_config = replace(
                         config,
@@ -751,7 +887,11 @@ def main() -> int:
                         if config.kv_cache == "paged"
                         else None
                     )
-                    if kind == "lossy" and args.quick and config.model_id not in baselines:
+                    if (
+                        (kind == "lossy" or (kind == "speculative" and config.quant != "bf16"))
+                        and args.quick
+                        and config.model_id not in baselines
+                    ):
                         baselines[config.model_id] = _baseline_ppl(
                             oracle, config.model_id, model_dir
                         )
@@ -761,13 +901,50 @@ def main() -> int:
                     model = quality.model
                     ppl = kl = None
                     gate: GateReport | None = None
+                    target_gate: GateReport | None = None
                     expected: list[list[int]] = []
                     if kind == "lossy":
                         baseline = baselines[config.model_id] if args.quick else oracle.wikitext_ppl
-                        gate, ppl, kl = _lossy_gate(quality, oracle, baseline, args.quick)
+                        quality_key = replace(
+                            gate_config, max_seq_len=max(2048, max(map(len, oracle.prompts)) + 64)
+                        )
+                        if quality_key not in quality_cache:
+                            quality_cache[quality_key] = _lossy_gate(
+                                quality, oracle, baseline, args.quick
+                            )
+                        gate, ppl, kl = quality_cache[quality_key]
                     elif kind == "lossless":
                         gate = _lossless_gate(quality, oracle)
                     else:
+                        if config.quant == "bf16" and config.kv_dtype == "bf16":
+                            target_gate = _lossless_gate(quality, oracle)
+                        else:
+                            baseline = (
+                                baselines[config.model_id] if args.quick else oracle.wikitext_ppl
+                            )
+                            quality_key = replace(
+                                gate_config,
+                                max_seq_len=max(2048, max(map(len, oracle.prompts)) + 64),
+                            )
+                            if quality_key not in quality_cache:
+                                quality_cache[quality_key] = _lossy_gate(
+                                    quality, oracle, baseline, args.quick
+                                )
+                            target_gate, ppl, kl = quality_cache[quality_key]
+                        if not target_gate.passed:
+                            _record_failure(
+                                "A6p",
+                                replace(config, spec_decode=False),
+                                variant,
+                                matrix.cumulative,
+                                target_gate,
+                                ppl,
+                                kl,
+                            )
+                            failed_tracks.add(stage.track)
+                            del quality, model
+                            torch.cuda.empty_cache()
+                            break
                         reference = quality.generate(
                             oracle.prompts, SamplingParams(max_new_tokens=64)
                         )
@@ -792,11 +969,9 @@ def main() -> int:
                     )
                     del quality
                     torch.cuda.empty_cache()
-                    blocks = (
-                        math.ceil(config.max_seq_len / config.block_size) * config.max_batch_size
-                        if config.kv_cache == "paged"
-                        else None
-                    )
+                    # Timed pools are sized by the engine after its warmup, not from
+                    # maximum sequence length multiplied by the batch size.
+                    blocks = None
                     baseline_lines: list[ResultLine] = []
                     draft_model = None
                     if kind == "speculative":
@@ -804,28 +979,76 @@ def main() -> int:
                             snapshots[config.draft_model_id] = resolve_model_dir(
                                 config.draft_model_id
                             )
-                        target = LLMEngine(
-                            replace(config, spec_decode=False),
-                            eos_ids,
-                            model=model,
-                            num_blocks=blocks,
-                        )
-                        for _ in range(args.repeat):
-                            baseline_lines.append(
-                                _record(
-                                    "A6p",
-                                    replace(config, spec_decode=False),
-                                    target,
-                                    requests,
-                                    variant,
-                                    None,
-                                    None,
-                                    None,
-                                    cumulative=matrix.cumulative,
-                                    quick=args.quick,
-                                    publish=False,
-                                )
+                        target = None
+                        try:
+                            target = LLMEngine(
+                                replace(config, spec_decode=False),
+                                eos_ids,
+                                model=model,
+                                num_blocks=blocks,
                             )
+                            _check_capacity(target, requests, replace(config, spec_decode=False))
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del target, model
+                            torch.cuda.empty_cache()
+                            continue
+                        assert target_gate is not None
+                        try:
+                            target_check = target.generate(
+                                [check_request.prompt_token_ids], check_params, return_logits=True
+                            )
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del target, model
+                            torch.cuda.empty_cache()
+                            continue
+                        timed_target_gate = _compare_generated(
+                            quality_check, target_check, target_gate
+                        )
+                        if not timed_target_gate.passed:
+                            _record_failure(
+                                "A6p",
+                                replace(config, spec_decode=False),
+                                variant,
+                                matrix.cumulative,
+                                timed_target_gate,
+                                ppl,
+                                kl,
+                            )
+                            failed_tracks.add(stage.track)
+                            del target, model
+                            torch.cuda.empty_cache()
+                            break
+                        target_gate = replace(target_gate, detail=timed_target_gate.detail)
+                        try:
+                            for _ in range(args.repeat):
+                                baseline_lines.append(
+                                    _record(
+                                        "A6p",
+                                        replace(config, spec_decode=False),
+                                        target,
+                                        requests,
+                                        dict(variant),
+                                        target_gate,
+                                        ppl,
+                                        kl,
+                                        cumulative=matrix.cumulative,
+                                        quick=args.quick,
+                                        publish=False,
+                                    )
+                                )
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del target, model
+                            torch.cuda.empty_cache()
+                            continue
                         del target
                         torch.cuda.empty_cache()
                         gate_decoder = SpeculativeDecoder(
@@ -836,10 +1059,18 @@ def main() -> int:
                             draft_model_dir=snapshots[config.draft_model_id],
                         )
                         gate = _spec_gate(gate_decoder, oracle, expected)
+                        variant = {**variant, "spec_agreement_pct": gate.exact_match_pct}
                         draft_model = gate_decoder.draft_model
                         del gate_decoder
                         torch.cuda.empty_cache()
                     assert gate is not None
+                    oracle_gate = target_gate if kind == "speculative" else gate
+                    assert oracle_gate is not None
+                    variant = {
+                        **variant,
+                        "oracle_exact_match_pct": oracle_gate.exact_match_pct,
+                        "oracle_near_ties": oracle_gate.near_ties,
+                    }
                     if not gate.passed:
                         _record_failure(stage_id, config, variant, matrix.cumulative, gate, ppl, kl)
                         failed_tracks.add(stage.track)
@@ -847,12 +1078,34 @@ def main() -> int:
                         torch.cuda.empty_cache()
                         break
                     if kind == "speculative":
-                        decoder = SpeculativeDecoder(
-                            config, eos_ids, model=model, num_blocks=blocks, draft_model=draft_model
-                        )
-                        timed_check = decoder.generate(
-                            [check_request.prompt_token_ids], check_params, record_logits=True
-                        )
+                        decoder = None
+                        try:
+                            decoder = SpeculativeDecoder(
+                                config,
+                                eos_ids,
+                                model=model,
+                                num_blocks=blocks,
+                                draft_model=draft_model,
+                            )
+                            _check_capacity(decoder, requests, config)
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del decoder, model, draft_model
+                            torch.cuda.empty_cache()
+                            continue
+                        try:
+                            timed_check = decoder.generate(
+                                [check_request.prompt_token_ids], check_params, record_logits=True
+                            )
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del decoder, model, draft_model
+                            torch.cuda.empty_cache()
+                            continue
                         gate = _compare_generated(quality_check, timed_check, gate)
                         del decoder
                         torch.cuda.empty_cache()
@@ -865,22 +1118,75 @@ def main() -> int:
                             torch.cuda.empty_cache()
                             break
                         for baseline_line in baseline_lines:
-                            baseline_line.passed_gate = gate.passed
-                            baseline_line.exact_match_pct = gate.exact_match_pct
-                            baseline_line.notes += "; " + gate.detail
                             write_result(baseline_line, RESULTS)
-                        decoder = SpeculativeDecoder(
-                            config, eos_ids, model=model, num_blocks=blocks, draft_model=draft_model
-                        )
+                        decoder = None
+                        try:
+                            decoder = SpeculativeDecoder(
+                                config,
+                                eos_ids,
+                                model=model,
+                                num_blocks=blocks,
+                                draft_model=draft_model,
+                            )
+                            _check_capacity(decoder, requests, config)
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del decoder, model, draft_model
+                            torch.cuda.empty_cache()
+                            continue
                         engine = decoder
                     else:
                         decoder = None
-                        engine = LLMEngine(config, eos_ids, model=model, num_blocks=blocks)
+                        engine = None
+                        try:
+                            warmup_lengths = None
+                            if (
+                                config.scheduler == "static"
+                                and variant.get("workload") == "interruption"
+                            ):
+                                warmup_lengths = []
+                                for step in sorted({r.arrival_step for r in requests}):
+                                    lengths = [
+                                        len(r.prompt_token_ids)
+                                        for r in requests
+                                        if r.arrival_step == step
+                                    ]
+                                    warmup_lengths.extend(
+                                        lengths[i : i + config.max_batch_size]
+                                        for i in range(0, len(lengths), config.max_batch_size)
+                                    )
+                            engine = LLMEngine(
+                                config,
+                                eos_ids,
+                                model=model,
+                                num_blocks=blocks,
+                                warmup_lengths=warmup_lengths,
+                            )
+                            _check_capacity(engine, requests, config)
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del engine, model
+                            torch.cuda.empty_cache()
+                            continue
                         assert quality_check is not None
-                        timed_check = engine.generate(
-                            [check_request.prompt_token_ids], check_params, return_logits=True
-                        )
-                        gate = _compare_generated(quality_check, timed_check, gate)
+                        try:
+                            timed_check = engine.generate(
+                                [check_request.prompt_token_ids], check_params, return_logits=True
+                            )
+                            gate = _compare_generated(quality_check, timed_check, gate)
+                            if gate.passed and stage.track == "B":
+                                gate = _batch_timed_gate(engine, requests, gate)
+                        except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                            _record_status(
+                                stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                            )
+                            del engine, model
+                            torch.cuda.empty_cache()
+                            continue
                         if not gate.passed:
                             _record_failure(
                                 stage_id, config, variant, matrix.cumulative, gate, ppl, kl
@@ -889,21 +1195,34 @@ def main() -> int:
                             del engine, model
                             torch.cuda.empty_cache()
                             break
-                    for _ in range(args.repeat):
-                        _record(
-                            stage_id,
-                            config,
-                            engine,
-                            requests,
-                            variant,
-                            gate,
-                            ppl,
-                            kl,
-                            prefix_requested=int(variant.get("prefix_cached_tokens_requested", 0)),
-                            timeline=variant.get("workload") == "interruption",
-                            decoder=decoder,
-                            cumulative=matrix.cumulative,
-                            quick=args.quick,
+                    try:
+                        for _ in range(args.repeat):
+                            _record(
+                                stage_id,
+                                config,
+                                engine,
+                                requests,
+                                variant,
+                                gate,
+                                ppl,
+                                kl,
+                                prefix_requested=int(
+                                    variant.get("prefix_cached_tokens_requested", 0)
+                                ),
+                                timeline=variant.get("workload") == "interruption",
+                                decoder=decoder,
+                                cumulative=matrix.cumulative,
+                                quick=args.quick,
+                            )
+                    except (torch.OutOfMemoryError, OutOfBlocksError) as exc:
+                        _record_status(
+                            stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
+                        )
+                    except ValueError as exc:
+                        if "request exceeds available KV block capacity" not in str(exc):
+                            raise
+                        _record_status(
+                            stage_id, config, variant, matrix.cumulative, "capacity", str(exc)
                         )
                     del engine, decoder, model, draft_model
                     torch.cuda.empty_cache()

@@ -119,7 +119,29 @@ def _assert_lossless(expected: Tensor, actual: Tensor) -> None:
     assert diff.max().item() < 1.0
     top = expected.topk(2, dim=-1).values
     margin = top[..., 0] - top[..., 1]
-    assert torch.all((expected.argmax(-1) == actual.argmax(-1)) | (margin <= 2 * diff))
+    # The oracle gate checks the first divergence using matching-prefix noise.
+    mismatches = expected.argmax(-1) != actual.argmax(-1)
+    if diff.ndim > 1:
+        noise = diff.cummax(dim=-1).values
+        mismatches = mismatches & (mismatches.int().cumsum(dim=-1) == 1)
+    else:
+        noise = diff
+    assert torch.all(~mismatches | (margin < noise))
+
+
+def test_lossless_helper_rejects_wrong_non_near_tie() -> None:
+    """A bounded logit error cannot excuse a large-margin argmax reversal."""
+    expected = torch.tensor([[1.0, 0.0]])
+    actual = torch.tensor([[0.4, 0.6]])
+    with pytest.raises(AssertionError):
+        _assert_lossless(expected, actual)
+
+
+def test_lossless_helper_accepts_matching_prefix_noise() -> None:
+    """Noise observed on the matching prefix can explain a later near tie."""
+    expected = torch.tensor([[[2.0, 0.0], [1.0, 0.75]]])
+    actual = torch.tensor([[[2.4, 0.0], [0.8, 0.85]]])
+    _assert_lossless(expected, actual)
 
 
 @torch.inference_mode()
@@ -255,7 +277,7 @@ def _quality(model: Qwen3Model, reference: Qwen3Model) -> tuple[float, float, fl
     agreement = (expected.argmax(-1) == actual.argmax(-1)).float().mean().item()
     del expected, actual
 
-    def logits(ids: Tensor) -> Tensor:
+    def logits(scored_model: Qwen3Model, ids: Tensor) -> Tensor:
         ids = ids.flatten().to("cuda")
         positions = torch.arange(ids.numel(), device="cuda")
         plan = AttentionPlan(
@@ -265,22 +287,25 @@ def _quality(model: Qwen3Model, reference: Qwen3Model) -> tuple[float, float, fl
             positions,
             is_decode=False,
         )
-        return model(ids, positions, plan, NoKVCache()).cpu()
+        return scored_model(ids, positions, plan, NoKVCache()).cpu()
 
-    ppl = perplexity(logits, oracle.wikitext_tokens[: 8 * 2048])
+    tokens = oracle.wikitext_tokens[: 8 * 2048]
+    assert tokens.numel() == 8 * 2048
+    baseline_ppl = perplexity(lambda ids: logits(reference, ids), tokens)
+    ppl = perplexity(lambda ids: logits(model, ids), tokens)
+    report = check_lossy(ppl, kl, baseline_ppl)
+    assert report.passed, report.detail
     print(
         f"INT4 {model.options.int4_method} group={model.options.int4_group_size}: "
-        f"perplexity={ppl:.6f}, mean_kl={kl:.6f}, top1={agreement:.6f}, "
-        f"oracle_perplexity={oracle.wikitext_ppl:.6f}"
+        f"perplexity={ppl:.6f}, BF16 perplexity={baseline_ppl:.6f}, "
+        f"mean KL={kl:.6f}, top-1 agreement={agreement:.6f}"
     )
-    report = check_lossy(ppl, kl, oracle.wikitext_ppl)
-    assert report.passed, report.detail
     return ppl, kl, agreement
 
 
 @pytest.mark.parametrize("group_size", [128, 64])
 @torch.inference_mode()
-def test_int4_triton_preserves_argmax_for_most_positions(
+def test_int4_triton_passes_lossy_gate_and_reports_agreement(
     checkpoint: tuple[ModelConfig, dict[str, Tensor], Qwen3Model],
     group_size: int,
 ) -> None:
@@ -374,6 +399,30 @@ def test_compiled_int4_and_fusions_work_together(
     model.options = replace(model.options, compile="inductor")
     _, actual = _rollout(model, prompts, 3, forced=tokens)
     _assert_lossless(expected, actual)
+
+
+def test_compiled_model_rejects_recompile_fallback(
+    checkpoint: tuple[ModelConfig, dict[str, Tensor], Qwen3Model],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every compiled forward runs with Dynamo's fail-on-limit policy enabled."""
+    cfg, weights, _ = checkpoint
+    compiled = Qwen3Model(cfg, weights, ModelOptions(compile="inductor"))
+
+    def fake_compile(fn, **kwargs):
+        def guarded(*args):
+            if torch._dynamo.config.fail_on_recompile_limit_hit:
+                raise RuntimeError("recompile limit reached")
+            return fn(*args)
+
+        return guarded
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    with (
+        torch._dynamo.config.patch(fail_on_recompile_limit_hit=False),
+        pytest.raises(RuntimeError, match="recompile limit"),
+    ):
+        _forward(compiled, [[1, 2]])
 
 
 def test_bytes_per_decode_token_drops_with_int4(

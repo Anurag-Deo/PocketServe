@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 from collections import defaultdict
@@ -142,6 +143,14 @@ def _matching_rows(rows: list[Row], stage: str, key: str) -> list[Row]:
     return [r for r in rows if r.get("stage_id") == stage and _number(r, key) is not None]
 
 
+def _workload_variant(row: Row, *, include_spec_k: bool = True) -> Row:
+    """Extract workload inputs without correctness outcomes."""
+    ignored = {"oracle_exact_match_pct", "oracle_near_ties", "spec_agreement_pct"}
+    if not include_spec_k:
+        ignored.add("spec_k")
+    return {key: value for key, value in (row.get("variant") or {}).items() if key not in ignored}
+
+
 def _workload_matches(a: Row, b: Row) -> bool:
     fields = (
         "gpu_name",
@@ -150,7 +159,6 @@ def _workload_matches(a: Row, b: Row) -> bool:
         "gen_len",
         "batch_size",
         "num_requests",
-        "cumulative",
         "workload",
         "workload_kind",
         "temperature",
@@ -158,10 +166,7 @@ def _workload_matches(a: Row, b: Row) -> bool:
     )
     if any(a.get(key) != b.get(key) for key in fields):
         return False
-    av, bv = a.get("variant") or {}, b.get("variant") or {}
-    return {k: v for k, v in av.items() if k != "spec_k"} == {
-        k: v for k, v in bv.items() if k != "spec_k"
-    }
+    return _workload_variant(a, include_spec_k=False) == _workload_variant(b, include_spec_k=False)
 
 
 def _baseline(
@@ -183,6 +188,13 @@ def _baseline(
             matches.append(candidate)
     if not matches:
         return None
+    same_label = [match for match in matches if match.get("cumulative") == row.get("cumulative")]
+    if same_label:
+        matches = same_label
+    else:
+        cumulative = [match for match in matches if match.get("cumulative") is True]
+        if cumulative:
+            matches = cumulative
     result = dict(matches[0])
     result[metric] = statistics.median(float(match[metric]) for match in matches)
     return result
@@ -195,17 +207,12 @@ def _ladder_baseline(row: Row, rows: list[Row], metric: str) -> tuple[str | None
     if stage == "A7":
         candidates.append("A6")
     if row.get("cumulative") is False and stage in {
-        "A3",
-        "A4",
-        "A5A",
-        "A5B",
-        "A5C",
-        "A5",
-        "A6n",
-        "A6",
-        "A6c",
+        "A3", "A4", "A5A", "A5B", "A5C", "A5", "A6n", "A6", "A6c"
     }:
-        candidates.append("A2")
+        compile_mode = (row.get("config_flags") or {}).get("compile")
+        candidates = ["A3" if compile_mode == "inductor" and stage not in {"A3", "A4"} else "A2"]
+    elif row.get("cumulative") is False and stage in {"B11a", "BMAX"}:
+        candidates.append("B9")
     for candidate in candidates:
         base = _baseline(row, rows, candidate, metric=metric)
         if base is not None:
@@ -218,7 +225,8 @@ def _median_measurement(row: Row, rows: list[Row], metric: str) -> float:
         r[metric]
         for r in _matching_rows(rows, str(row.get("stage_id")), metric)
         if _workload_matches(row, r)
-        and r.get("variant") == row.get("variant")
+        and r.get("cumulative") == row.get("cumulative")
+        and _workload_variant(r) == _workload_variant(row)
         and r.get("config_flags") == row.get("config_flags")
     ]
     return statistics.median(matches)
@@ -339,7 +347,9 @@ def figure_speed_quality(rows: list[Row], gpu: str) -> Figure | None:
     data = [
         r
         for r in rows
-        if _number(r, "decode_tok_s") is not None and _number(r, "wikitext_ppl") is not None
+        if _number(r, "decode_tok_s") is not None
+        and _number(r, "wikitext_ppl") is not None
+        and r.get("wikitext_ppl_scope") == "full_stream"
     ]
     if not data:
         return None
@@ -401,38 +411,69 @@ def figure_vram(rows: list[Row], gpu: str) -> Figure | None:
 
 
 def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
-    """Compare throughput and tail latency against recorded concurrency."""
-    groups: dict[tuple[str, str], list[tuple[float, Row]]] = defaultdict(list)
+    """Compare throughput and tail latency against observed peak concurrency."""
+    groups: dict[tuple[str, object, object, str, str, str], list[Row]] = defaultdict(list)
     for row in rows:
-        variant = row.get("variant") or {}
-        concurrency = _number(variant, "concurrency")
-        source = "concurrency"
-        if concurrency is None:
-            concurrency = _number(row, "batch_size")
-            source = "batch size"
-        if concurrency is not None and (
-            _number(row, "total_tok_s") is not None or _number(row, "e2e_p99_ms") is not None
+        variant = _workload_variant(row)
+        workload = variant.get("workload", row.get("workload"))
+        if workload not in (None, "variable") or (workload is None and "concurrency" not in variant):
+            continue
+        if _number(row, "max_concurrent_requests") is None or not any(
+            _number(row, metric) is not None for metric in ("total_tok_s", "e2e_p99_ms")
         ):
-            groups[(str(row.get("stage_id", "?")), source)].append((concurrency, row))
+            continue
+        stage = str(row.get("stage_id", "?"))
+        config = row.get("config_flags") or {}
+        batch = row.get("batch_size")
+        remaining_variant = {key: value for key, value in variant.items() if key != "concurrency"}
+        workload_key = json.dumps(
+            [row.get(key) for key in ("gpu_name", "prompt_len", "gen_len", "num_requests")]
+        )
+        group_key = (
+            stage,
+            batch,
+            row.get("cumulative"),
+            json.dumps(config, sort_keys=True),
+            json.dumps(remaining_variant, sort_keys=True),
+            workload_key,
+        )
+        groups[group_key].append(row)
     if not groups:
         return None
     fig, axes = plt.subplots(1, 2, figsize=(11, 5))
-    for i, ((stage, source), group) in enumerate(groups.items()):
-        group.sort(key=lambda item: item[0])
+    for i, ((stage, batch, cumulative, config, variant, workload), group) in enumerate(
+        groups.items()
+    ):
+        label = f"{stage} · {'cumulative' if cumulative else 'isolated'}"
+        if batch is not None:
+            label += f" · batch {batch}"
+        label += (
+            f" · config {_config_key(json.loads(config))}"
+            f" · workload {_config_key([variant, workload])}"
+        )
         for ax, metric in zip(axes, ("total_tok_s", "e2e_p99_ms"), strict=True):
-            points = [(x, row) for x, row in group if _number(row, metric) is not None]
+            repeats: dict[str, list[tuple[float, float]]] = defaultdict(list)
+            for row in group:
+                value = _number(row, metric)
+                if value is not None:
+                    peak = float(row["max_concurrent_requests"])
+                    repeats[json.dumps(_workload_variant(row), sort_keys=True)].append((peak, value))
+            points = sorted(
+                (statistics.median(p[0] for p in values), statistics.median(p[1] for p in values))
+                for values in repeats.values()
+            )
             if points:
                 ax.plot(
-                    [x for x, _ in points],
-                    [row[metric] for _, row in points],
+                    [p[0] for p in points],
+                    [p[1] for p in points],
                     marker="o",
                     color=PALETTE[i % len(PALETTE)],
-                    label=f"{stage} ({source})",
+                    label=label,
                 )
     axes[0].set_ylabel("Total tokens / second")
     axes[1].set_ylabel("99th percentile end-to-end latency (ms)")
     for ax in axes:
-        ax.set_xlabel("Concurrent requests or batch size (see legend)")
+        ax.set_xlabel("Observed peak concurrent requests")
     axes[0].legend(frameon=False, ncol=2, fontsize=8)
     _title(axes[0], "Throughput and tail latency", gpu)
     return fig
@@ -443,24 +484,34 @@ def figure_itl(rows: list[Row], gpu: str) -> Figure | None:
     data = [
         r
         for r in rows
-        if r.get("stage_id") in ("B10", "B11a", "B11b")
+        if r.get("stage_id") in ("B10", "B11a", "B11b", "BMAX")
         and isinstance(r.get("itl_timeline_ms"), list)
         and r["itl_timeline_ms"]
+        and all(
+            isinstance(point, (list, tuple)) and len(point) == 2
+            for point in r["itl_timeline_ms"]
+        )
     ]
     if not data:
         return None
     fig, ax = plt.subplots(figsize=(11, 5))
     for row in data:
+        steps, gaps = zip(*row["itl_timeline_ms"], strict=True)
         ax.plot(
-            range(len(row["itl_timeline_ms"])),
-            row["itl_timeline_ms"],
+            steps,
+            gaps,
             label=f"{row['stage_id']} · {row.get('run_id', '')}",
             linewidth=1.5,
         )
-    ax.axvline(
-        80, color=PALETTE[-1], linestyle="--", linewidth=1, label="4K prompt arrival (step 80)"
-    )
-    ax.set_xlabel("Decode step")
+    for arrival in sorted({r["arrival_step"] for r in data if r.get("arrival_step") is not None}):
+        ax.axvline(
+            arrival,
+            color=PALETTE[-1],
+            linestyle="--",
+            linewidth=1,
+            label=f"4K prompt arrival (step {arrival})",
+        )
+    ax.set_xlabel("Scheduler step")
     ax.set_ylabel("Inter-token latency (ms)")
     ax.legend(frameon=False, fontsize=8)
     _title(ax, "Inter-token latency during long prefill", gpu)
@@ -473,6 +524,7 @@ def figure_prefix(rows: list[Row], gpu: str) -> Figure | None:
         r
         for r in rows
         if r.get("stage_id") == "B11a"
+        and (r.get("variant") or {}).get("workload") == "shared_prefix"
         and _number(r, "prefix_cache_hit_pct") is not None
         and _number(r, "ttft_ms") is not None
     ]
@@ -492,38 +544,58 @@ def figure_prefix(rows: list[Row], gpu: str) -> Figure | None:
 
 
 def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
-    """Plot speculative speedup only when a comparable target baseline exists."""
-    points: list[tuple[str, float, float]] = []
+    """Plot comparable speculative speedups separately by configuration."""
+    groups: dict[tuple[str, str, str, bool, str, str, str], dict[float, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for row in _matching_rows(rows, "A12", "decode_tok_s"):
-        variant = row.get("variant") or {}
+        variant = _workload_variant(row)
         config = row.get("config_flags") or {}
         k = variant.get("spec_k", config.get("spec_k"))
         domain = variant.get("domain")
         base = _baseline(row, rows, "A6p")
-        if (
+        if not (
             isinstance(k, (int, float))
             and isinstance(domain, str)
             and base
             and base["decode_tok_s"] > 0
         ):
-            points.append(
-                (
-                    domain,
-                    float(k),
-                    _median_measurement(row, rows, "decode_tok_s") / base["decode_tok_s"],
-                )
-            )
-    if not points:
+            continue
+        config_key = json.dumps(
+            {key: value for key, value in config.items() if key != "spec_k"}, sort_keys=True
+        )
+        variant_key = json.dumps(
+            {key: value for key, value in variant.items() if key != "spec_k"}, sort_keys=True
+        )
+        workload_key = json.dumps(
+            [row.get(key) for key in ("gpu_name", "prompt_len", "gen_len", "batch_size", "num_requests")]
+        )
+        key = (
+            domain,
+            str(config.get("quant", "unknown")),
+            str(variant.get("temperature", row.get("temperature", "unknown"))),
+            row.get("cumulative") is True,
+            config_key,
+            variant_key,
+            workload_key,
+        )
+        groups[key][float(k)].append(float(row["decode_tok_s"]) / float(base["decode_tok_s"]))
+    if not groups:
         return None
     fig, ax = plt.subplots(figsize=(9, 5))
-    for domain in sorted({p[0] for p in points}):
-        group = sorted((p for p in points if p[0] == domain), key=lambda p: p[1])
-        ax.plot([p[1] for p in group], [p[2] for p in group], marker="o", label=domain)
+    for (domain, quant, temperature, cumulative, config, variant, workload), group in groups.items():
+        points = sorted((k, statistics.median(values)) for k, values in group.items())
+        label = (
+            f"{domain} · {quant} · temperature {temperature}"
+            f" · {'cumulative' if cumulative else 'isolated'}"
+            f" · config {_config_key(json.loads(config))} · workload {_config_key([variant, workload])}"
+        )
+        ax.plot([p[0] for p in points], [p[1] for p in points], marker="o", label=label)
     ax.axhline(1, color=PALETTE[-1], linestyle="--", linewidth=1)
     ax.set_xlabel("Draft lookahead K")
     ax.set_ylabel("Speedup over comparable A6p")
     ax.legend(frameon=False)
-    _title(ax, "Speculative decoding by domain", gpu)
+    _title(ax, "Speculative decoding by configuration", gpu)
     return fig
 
 
@@ -605,6 +677,12 @@ def figure_architecture(gpu: str) -> Figure:
     return fig
 
 
+def _config_key(config: object) -> str:
+    """Return a stable short identifier for a recorded configuration."""
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
 def _cell(value: object) -> str:
     if value is None:
         return "—"
@@ -628,6 +706,9 @@ def table_track_a(rows: list[Row]) -> str:
         _with_speedups(rows, "decode_tok_s"),
         (
             ("stage_id", "Stage"),
+            ("run_id", "Run ID"),
+            ("config_key", "Configuration key"),
+            ("config_flags", "Configuration flags"),
             ("gpu_name", "GPU"),
             ("prompt_len", "Prompt tokens"),
             ("cumulative", "Cumulative"),
@@ -654,6 +735,10 @@ def table_track_b(rows: list[Row]) -> str:
         _with_speedups(rows, "total_tok_s"),
         (
             ("stage_id", "Stage"),
+            ("run_id", "Run ID"),
+            ("config_key", "Configuration key"),
+            ("config_flags", "Configuration flags"),
+            ("cumulative", "Cumulative"),
             ("gpu_name", "GPU"),
             ("batch_size", "Batch size"),
             ("num_requests", "Requests"),
@@ -682,7 +767,9 @@ def _with_speedups(rows: list[Row], metric: str) -> list[Row]:
         speedup: float | str = "unavailable"
         if base and base[metric] > 0 and _number(row, metric) is not None:
             speedup = _median_measurement(row, rows, metric) / base[metric]
-        enriched.append({**row, "speedup": speedup})
+        enriched.append(
+            {**row, "config_key": _config_key(row.get("config_flags")), "speedup": speedup}
+        )
     return enriched
 
 

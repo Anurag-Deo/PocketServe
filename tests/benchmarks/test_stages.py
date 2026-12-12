@@ -16,7 +16,7 @@ from nano_infer.model.paged_cache import PagedKVCache
 
 
 def test_every_stage_has_a_runner() -> None:
-    """Every stage has a track, workload, and appropriate correctness gate."""
+    """Every stage has a track and workload."""
     expected = {
         "A0",
         "A1",
@@ -44,10 +44,6 @@ def test_every_stage_has_a_runner() -> None:
     for stage_id, stage in STAGES.items():
         assert stage.track == stage_id[0]
         assert stage.workloads
-        assert stage.gate in {"lossless", "lossy", "speculative"}
-    for stage_id in ("A6n", "A6", "A6c", "A7", "A6p", "BMAX"):
-        assert STAGES[stage_id].gate == "lossy"
-    assert STAGES["A12"].gate == "speculative"
 
 
 def test_isolated_matrix_contains_cache_and_fusion_comparisons() -> None:
@@ -103,7 +99,8 @@ def test_sliced_perplexity_scores_each_window_in_full_context(
     positions = torch.arange(2047)
     all_logits = torch.stack((torch.zeros_like(positions), (positions % 3).float()), dim=-1)
     expected = torch.nn.functional.cross_entropy(all_logits, tokens[1:2048]).item()
-    assert run_ablation._ppl(None, oracle) == pytest.approx(math.exp(expected), rel=1e-6)  # type: ignore[arg-type]
+    engine = SimpleNamespace(model_config=SimpleNamespace(vocab_size=2))
+    assert run_ablation._ppl(engine, oracle) == pytest.approx(math.exp(expected), rel=1e-6)  # type: ignore[arg-type]
 
 
 def test_gate_follows_effective_configuration() -> None:

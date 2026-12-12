@@ -84,11 +84,18 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
     supported_by_shape: list[list[str]] = []
     default_kernels: list[str] = []
     for (q, k, v), causal in shapes:
+        mask = (
+            None
+            if causal
+            else torch.ones((q.shape[0], 1, 1, k.shape[2]), device=q.device, dtype=torch.bool)
+        )
         supported: list[str] = []
         for backend in backends:
             try:
                 with sdpa_kernel(backend):
-                    F.scaled_dot_product_attention(q, k, v, enable_gqa=True, is_causal=causal)
+                    F.scaled_dot_product_attention(
+                        q, k, v, attn_mask=mask, enable_gqa=True, is_causal=causal
+                    )
                     torch.cuda.synchronize()
             except RuntimeError as exc:
                 if not _is_unsupported(exc):
@@ -97,7 +104,9 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
             supported.append(str(backend).split(".")[-1])
         supported_by_shape.append(supported)
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            F.scaled_dot_product_attention(q, k, v, enable_gqa=True, is_causal=causal)
+            F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, enable_gqa=True, is_causal=causal
+            )
             torch.cuda.synchronize()
         events = prof.events()
         if events is None:
@@ -106,7 +115,10 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
         if not kernels:
             raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
         default_kernels.append(kernels[0])
-    decode = f"{default_kernels[1]} (supported backends: {', '.join(supported_by_shape[1])})"
+    decode = (
+        f"{default_kernels[1]} (per-row Boolean mask; supported backends: "
+        f"{', '.join(supported_by_shape[1])})"
+    )
     return supported_by_shape[0], default_kernels[0], decode
 
 
@@ -126,16 +138,24 @@ def _matmul_throughput() -> tuple[float, float | None, bool]:
     bf16_tflops = 2 * n**3 / (bf16_ms / 1000) / 1e12
     fp8_tflops = None
     scaled_mm_supported = False
-    a8 = a.to(torch.float8_e4m3fn)
-    b8 = b.t().contiguous().t().to(torch.float8_e4m3fn)
-    scale = torch.ones((), device="cuda", dtype=torch.float32)
+    b8 = b.t().contiguous().to(torch.float8_e4m3fn).t()
+    scale_b = torch.ones((1, n), device="cuda", dtype=torch.float32)
     try:
-        fp8_ms = _elapsed_ms(
-            lambda: torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
-                a8, b8, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16
+        for rows in (1, n):
+            a8 = a[:rows].contiguous().to(torch.float8_e4m3fn)
+            scale_a = torch.ones((rows, 1), device="cuda", dtype=torch.float32)
+            fp8_ms = _elapsed_ms(
+                lambda a8=a8, scale_a=scale_a: torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
+                    a8,
+                    b8,
+                    scale_a=scale_a,
+                    scale_b=scale_b,
+                    out_dtype=torch.float32,
+                    use_fast_accum=False,
+                )
             )
-        )
-        fp8_tflops = 2 * n**3 / (fp8_ms / 1000) / 1e12
+            if rows == n:
+                fp8_tflops = 2 * n**3 / (fp8_ms / 1000) / 1e12
         scaled_mm_supported = True
     except RuntimeError as exc:
         if not _is_unsupported(exc):
@@ -151,6 +171,7 @@ def measure_hardware(config: ModelConfig) -> Hardware:
     bf16_bytes, int4_bytes = weight_bytes(config)
     return Hardware(
         gpu_name=torch.cuda.get_device_name(),
+        gpu_memory_bytes=torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory,
         copy_bandwidth_gbs=bandwidth,
         bf16_tflops=bf16_tflops,
         fp8_tflops=fp8_tflops,

@@ -48,6 +48,29 @@ def test_decode_matches_reference() -> None:
     torch.testing.assert_close(actual, expected, atol=0.004, rtol=0.004)
 
 
+def test_attention_strided_lengths() -> None:
+    """All length and offset vectors may be noncontiguous views."""
+    from nano_infer.kernels.paged_attn_triton import paged_decode_attention
+    from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+
+    torch.manual_seed(93)
+    keys = torch.randn((3, 16, 1, 16), device="cuda")
+    values = torch.randn_like(keys)
+    table = torch.tensor([[0], [1], [2]], dtype=torch.int32, device="cuda")
+    q = torch.randn((3, 2, 16), device="cuda")
+    lengths = torch.tensor([3, 0, 4, 0, 5, 0], device="cuda")[::2]
+    torch.testing.assert_close(
+        paged_decode_attention(q, keys, values, table, lengths),
+        paged_decode_attention(q, keys, values, table, lengths.contiguous()),
+    )
+    past = torch.tensor([1, 0, 0, 0, 4, 0], device="cuda")[::2]
+    cu = torch.tensor([0, 0, 2, 0, 2, 0, 3, 0], device="cuda")[::2]
+    torch.testing.assert_close(
+        paged_prefill_attention(q, keys, values, table, past, cu),
+        paged_prefill_attention(q, keys, values, table, past.contiguous(), cu.contiguous()),
+    )
+
+
 def test_attention_strided_block_tables() -> None:
     """Decode and ragged prefill honor both strides of a block-table view."""
     from nano_infer.kernels.paged_attn_triton import paged_decode_attention

@@ -279,7 +279,9 @@ class ResultLine:   # every key of spec 8.3 is a field; optional ones default to
     run_id: str; timestamp: str; gpu_name: str; driver_version: str; torch_version: str; triton_version: str
     sdpa_backend: str | None = None; prompt_len: int | None = None; gen_len: int | None = None
     batch_size: int | None = None; num_requests: int | None = None; ttft_ms: float | None = None
-    e2e_p99_ms: float | None = None    # 99th percentile of per-request latency, first token to last token
+    e2e_p99_ms: float | None = None    # 99th percentile of arrival-to-completion latency (TTFT plus inter-token gaps)
+    first_to_last_p99_ms: float | None = None   # 99th percentile of first-token-to-last-token latency
+    output_tok_s: float | None = None  # generated tokens per second over the workload's wall time
     tpot_p50_ms: float | None = None; tpot_p99_ms: float | None = None; itl_p99_ms: float | None = None
     decode_tok_s: float | None = None; total_tok_s: float | None = None; mbu_pct: float | None = None
     peak_vram_mb: float | None = None; wasted_kv_pct: float | None = None
@@ -292,7 +294,8 @@ class ResultLine:   # every key of spec 8.3 is a field; optional ones default to
     pool_free_vram_mb: float | None = None; variant: dict[str, object] | None = None
     weights_mb: float | None = None; kv_cache_mb: float | None = None; kv_live_mb: float | None = None
     # weights read per decode token; all KV storage allocated (static cache or paged pool); KV storage holding live tokens
-    itl_timeline_ms: list[float] | None = None; passed_gate: bool = False; notes: str = ""
+    itl_timeline_ms: list[float] | None = None; passed_gate: bool | None = None; notes: str = ""
+    # passed_gate: None = not evaluated (external reference), False = a measured failure
     def to_dict(self) -> dict[str, object]
 def new_run_id() -> str
 def write_result(line: ResultLine, results_dir: Path) -> Path   # appends to results/track_a.jsonl or track_b.jsonl

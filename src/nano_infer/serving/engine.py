@@ -29,6 +29,24 @@ from nano_infer.weights import load_weights
 _DEFAULT_SAMPLING = SamplingParams()
 
 
+def _validate_model(model: Qwen3Model, config: EngineConfig, model_id: str) -> None:
+    """Reject supplied models whose identity or execution options differ."""
+    if model.config.model_id != model_id:
+        raise ValueError(f"model_id mismatch: expected {model_id}, got {model.config.model_id}")
+    expected = ModelOptions.from_engine(config)
+    for name in (
+        "fusions",
+        "quant",
+        "int4_group_size",
+        "attn_backend",
+        "fuse_projections",
+        "int4_method",
+        "compile",
+    ):
+        if getattr(model.options, name) != getattr(expected, name):
+            raise ValueError(f"model option {name} does not match engine configuration")
+
+
 def default_calibration_prompts() -> tuple[Sequence[int], ...]:
     """Load three calibration prompts disjoint from the eight gate prompts."""
     text = (
@@ -83,6 +101,23 @@ class RunResult:
 
 
 @dataclass
+class _HostStep:
+    requests: list[Request]
+    ids: list[int]
+    positions: list[int]
+    pasts: list[int]
+    lengths: list[int]
+    offsets: list[int]
+    logit_positions: list[int]
+    slots: list[int]
+    tables: list[list[int]]
+    end_positions: list[int]
+    padding_rows: list[int]
+    cache_rows: list[int]
+    decode: bool
+
+
+@dataclass
 class _Step:
     requests: list[Request]
     input_ids: Tensor
@@ -105,6 +140,7 @@ class LLMEngine:
         model: Qwen3Model | None = None,
         model_dir: Path | None = None,
         num_blocks: int | None = None,
+        warmup_lengths: Sequence[Sequence[int]] | None = None,
     ) -> None:
         config.validate()
         if config.spec_decode:
@@ -145,12 +181,13 @@ class LLMEngine:
             self.model = Qwen3Model(self.model_config, weights, options).eval()
             del weights
         else:
+            _validate_model(model, config, config.model_id)
             self.model_config = model.config
             self.model = model.eval()
         self.pool_free_vram_mb: float | None = None
         self.blocks: BlockManager | None = None
         if config.kv_cache == "paged":
-            self._warmup_paged()
+            self._warmup_paged(warmup_lengths)
             torch.cuda.synchronize(self.device)
             free, _ = torch.cuda.mem_get_info(self.device)
             self.pool_free_vram_mb = free / (1024 * 1024)
@@ -203,8 +240,31 @@ class LLMEngine:
             self.graph.capture_all()
             self.cache.reset()
 
-    def _warmup_paged(self) -> None:
-        """Initialize CUDA kernels and workspaces before sizing the pool."""
+    def _warmup_paged(self, batches: Sequence[Sequence[int]] | None) -> None:
+        """Initialize kernels with each workload batch before sizing the pool."""
+        if batches is not None:
+            if not batches:
+                raise ValueError("warmup_lengths must contain at least one batch")
+            for batch in batches:
+                if (
+                    not batch
+                    or len(batch) > self.config.max_batch_size
+                    or any(length < 1 or length > self.config.max_seq_len for length in batch)
+                ):
+                    raise ValueError(
+                        "warmup_lengths must fit the configured batch and sequence sizes"
+                    )
+                if self.config.scheduler == "single" and len(batch) != 1:
+                    raise ValueError("single scheduler warmup requires one sequence")
+                if self.config.chunked_prefill and sum(batch) > self.config.max_num_batched_tokens:
+                    raise ValueError("warmup_lengths exceed max_num_batched_tokens")
+                lengths = (
+                    ([max(batch)] * len(batch))
+                    if self.config.scheduler == "static"
+                    else list(batch)
+                )
+                self._warmup_paged_batch(lengths)
+            return
         if self.config.chunked_prefill:
             decoders = min(self.config.max_batch_size - 1, self.config.max_num_batched_tokens - 1)
             prefill = min(self.config.max_seq_len, self.config.max_num_batched_tokens - decoders)
@@ -214,6 +274,9 @@ class LLMEngine:
         else:
             rows = 1 if self.config.scheduler == "single" else self.config.max_batch_size
             lengths = [self.config.max_seq_len, *([1] * (rows - 1))]
+        self._warmup_paged_batch(lengths)
+
+    def _warmup_paged_batch(self, lengths: Sequence[int]) -> None:
         size = len(lengths)
         count = sum(lengths)
         blocks_per_row = [math.ceil(length / self.config.block_size) for length in lengths]
@@ -256,6 +319,9 @@ class LLMEngine:
         torch.cuda.synchronize(self.device)
 
     def _prepare(self, requests: list[Request]) -> _Step:
+        return self._stage(self._prepare_host(requests))
+
+    def _prepare_host(self, requests: list[Request]) -> _HostStep:
         ids: list[int] = []
         positions: list[int] = []
         pasts: list[int] = []
@@ -314,27 +380,49 @@ class LLMEngine:
                 table = self.blocks.block_table(request.request_id)
                 tables.append(table + [0] * (table_width - len(table)))
 
+        decode = all(r.request_id in decoders for r in selected) and self.config.kv_cache != "none"
+        used_rows = {r.cache_row for r in selected}
+        padding_rows = [row for row in range(self.config.max_batch_size) if row not in used_rows]
+        return _HostStep(
+            selected,
+            ids,
+            positions,
+            pasts,
+            lengths,
+            offsets,
+            logit_positions,
+            slots,
+            tables,
+            end_positions,
+            padding_rows,
+            [r.cache_row for r in selected],
+            decode,
+        )
+
+    def _stage(self, host: _HostStep) -> _Step:
         def tensor(values: list[int], dtype: torch.dtype = torch.int64) -> Tensor:
             return torch.tensor(values, dtype=dtype, device=self.device)
 
-        decode = all(r.request_id in decoders for r in selected) and self.config.kv_cache != "none"
         plan = AttentionPlan(
-            tensor(pasts),
-            tensor(lengths),
-            tensor(offsets),
-            tensor(logit_positions),
-            cache_rows=tensor([r.cache_row for r in selected])
-            if isinstance(self.cache, StaticKVCache)
-            else None,
-            block_tables=torch.tensor(tables, dtype=torch.int32, device=self.device)
+            tensor(host.pasts),
+            tensor(host.lengths),
+            tensor(host.offsets),
+            tensor(host.logit_positions),
+            cache_rows=tensor(host.cache_rows) if isinstance(self.cache, StaticKVCache) else None,
+            block_tables=torch.tensor(host.tables, dtype=torch.int32, device=self.device)
             if self.blocks is not None
             else None,
-            slot_mapping=tensor(slots) if self.blocks is not None else None,
-            is_decode=decode,
+            slot_mapping=tensor(host.slots) if self.blocks is not None else None,
+            is_decode=host.decode,
         )
-        used_rows = {r.cache_row for r in selected}
-        padding_rows = [row for row in range(self.config.max_batch_size) if row not in used_rows]
-        return _Step(selected, tensor(ids), tensor(positions), plan, end_positions, padding_rows)
+        return _Step(
+            host.requests,
+            tensor(host.ids),
+            tensor(host.positions),
+            plan,
+            host.end_positions,
+            host.padding_rows,
+        )
 
     def _timed_step(
         self, scheduler: Scheduler, step: int, timer: StepTimer
@@ -342,19 +430,21 @@ class LLMEngine:
         prepared: _Step | None = None
 
         running: list[Request] = []
+        host_step: _HostStep | None = None
 
         def host() -> None:
-            nonlocal running
+            nonlocal running, host_step
             running = scheduler.schedule(step)
             for request in running.copy():
                 if len(request.prompt_ids) + len(request.output_ids) >= self.config.max_seq_len:
                     request.finish_reason = "length"
                     scheduler.finish(request)
                     running.remove(request)
+            host_step = self._prepare_host(running) if running else None
 
         def stage() -> None:
             nonlocal prepared
-            prepared = self._prepare(running) if running else None
+            prepared = self._stage(host_step) if host_step is not None else None
 
         def forward() -> Tensor | None:
             if prepared is None:
@@ -441,18 +531,19 @@ class LLMEngine:
             if self.blocks is not None:
                 for request, end in zip(prepared.requests, prepared.end_positions, strict=True):
                     self.blocks.mark_computed(request.request_id, end)
-                allocated, live = self.blocks.allocated_slots(), self.blocks.live_tokens()
+                allocated = self.blocks.allocated_slots()
+                live = self.blocks.live_tokens([r.request_id for r in scheduler.running])
             elif isinstance(self.cache, StaticKVCache):
                 allocated = self.cache.allocated_kv_bytes // self.model_config.kv_bytes_per_token
-                live = sum(r.computed_tokens for r in scheduler.reserved_batch) + sum(
+                live = sum(r.computed_tokens for r in scheduler.running) + sum(
                     end - request.computed_tokens
                     for request, end in zip(prepared.requests, prepared.end_positions, strict=True)
                 )
             else:
                 allocated = live = 0
             peak_allocated_bytes = max(peak_allocated_bytes, self.cache.allocated_kv_bytes)
-            if allocated > peak_allocated or (allocated == peak_allocated and live > peak_live):
-                peak_allocated, peak_live = allocated, live
+            peak_allocated = max(peak_allocated, allocated)
+            peak_live = max(peak_live, live)
             ready = [
                 request
                 for request, end in zip(prepared.requests, prepared.end_positions, strict=True)

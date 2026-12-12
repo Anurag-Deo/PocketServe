@@ -100,7 +100,7 @@ def sample_gpu() -> GpuSample:
 
 @dataclass
 class ResultLine:
-    """One benchmark result, including optional measurements and quality gates."""
+    """One benchmark result; an absent gate result means it was not evaluated."""
 
     stage_id: str
     track: Literal["A", "B"]
@@ -118,12 +118,14 @@ class ResultLine:
     batch_size: int | None = None
     num_requests: int | None = None
     ttft_ms: float | None = None
-    e2e_p99_ms: float | None = None
+    e2e_p99_ms: float | None = None  # Arrival to completion.
+    first_to_last_p99_ms: float | None = None
     tpot_p50_ms: float | None = None
     tpot_p99_ms: float | None = None
     itl_p99_ms: float | None = None
     decode_tok_s: float | None = None
-    total_tok_s: float | None = None
+    output_tok_s: float | None = None  # Generated tokens over workload wall time.
+    total_tok_s: float | None = None  # Prompt and generated tokens over workload wall time.
     mbu_pct: float | None = None
     peak_vram_mb: float | None = None
     weights_mb: float | None = None
@@ -139,15 +141,19 @@ class ResultLine:
     gpu_temp_c: int | None = None
     throttled: bool = False
     wikitext_ppl: float | None = None
+    wikitext_ppl_scope: Literal["full_stream", "quick_32_windows"] | None = None
     kl_to_oracle: float | None = None
     exact_match_pct: float | None = None
+    near_ties: int | None = None
     spec_acceptance_rate: float | None = None
     prefix_cache_hit_pct: float | None = None
     num_kv_blocks: int | None = None
     pool_free_vram_mb: float | None = None
     variant: dict[str, object] | None = None
-    itl_timeline_ms: list[float] | None = None
-    passed_gate: bool = False
+    itl_timeline_ms: list[tuple[int, float]] | None = None
+    arrival_step: int | None = None
+    status: Literal["measured", "capacity", "unsupported", "gate_failed"] = "measured"
+    passed_gate: bool | None = None
     notes: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -204,6 +210,7 @@ class Hardware:
     roofline_bf16_tok_s: float
     roofline_int4_tok_s: float
     sdpa_decode_kernel: str = ""
+    gpu_memory_bytes: int | None = None
 
 
 def load_hardware(results_dir: Path) -> Hardware:

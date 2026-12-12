@@ -132,6 +132,107 @@ def test_greedy_speculation_equals_target_only_decoding(
                 break
 
 
+def test_reused_child_block_is_never_overwritten(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """Both models preserve a cached child when its parent was evicted."""
+    decoder, _ = make_decoders()
+    decoder._target_forward_count = decoder._draft_forward_count = 0
+    prompt = list(range(8))
+    for model, cache in (
+        (decoder.model, decoder.target_cache),
+        (decoder.draft_model, decoder.draft_cache),
+    ):
+        blocks = BlockManager(4, 4, prefix_cache=True)
+        original = blocks.allocate(1, prompt)
+        decoder._forward(model, cache, blocks, 1, prompt, 0, 7, StepTimer(), force_prefill=True)
+        blocks.free(1)
+        blocks.allocate(2, list(range(20, 32)))
+        blocks.free(2)
+        table = blocks.allocate(3, prompt)
+        assert table[1] == original[1]
+        assert blocks.computed_prefix(3) == 0
+        child_before = cache.pool[:, :, table[1]].clone()
+        mappings: list[list[int]] = []
+
+        def capture(
+            _model: object, inputs: tuple[object, ...], *, captured: list[list[int]] = mappings
+        ) -> None:
+            plan = inputs[2]
+            assert isinstance(plan, AttentionPlan) and plan.slot_mapping is not None
+            captured.append(plan.slot_mapping.tolist())
+
+        hook = model.register_forward_pre_hook(capture)
+        decoder._forward(model, cache, blocks, 3, prompt, 0, 7, StepTimer(), force_prefill=True)
+        hook.remove()
+        assert mappings == [[table[0] * 4 + i for i in range(4)] + [-1] * 4]
+        torch.testing.assert_close(cache.pool[:, :, table[1]], child_before, rtol=0, atol=0)
+
+
+def test_supplied_speculative_models_must_match(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """Validate both target and draft model identity and execution flags."""
+    decoder, target = make_decoders()
+    with pytest.raises(ValueError, match="quant"):
+        SpeculativeDecoder(
+            replace(decoder.config, quant="int4_triton"), frozenset(), model=target.model
+        )
+    with pytest.raises(ValueError, match="model_id"):
+        SpeculativeDecoder(
+            decoder.config, frozenset(), model=target.model, draft_model=target.model
+        )
+    with pytest.raises(ValueError, match="attn_backend"):
+        decoder.draft_model.options = replace(decoder.draft_model.options, attn_backend="sdpa")
+        SpeculativeDecoder(
+            decoder.config, frozenset(), model=target.model, draft_model=decoder.draft_model
+        )
+
+
+def test_decode_metrics_exclude_prompt_forwards(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+) -> None:
+    """Decode counts and GPU time omit both initial prefills."""
+    decoder, _ = make_decoders()
+    result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=5))
+    assert result.decode_target_forward_count == result.target_forward_count - 1
+    assert result.decode_draft_forward_count == result.draft_forward_count - 1
+    assert result.decode_target_forward_count > 0
+    assert result.decode_draft_forward_count > 0
+    assert result.decode_gpu_ms == pytest.approx(sum(result.step_gpu_ms[2:]))
+
+
+def test_requests_share_the_same_arrival_time(
+    make_decoders: Callable[[], tuple[SpeculativeDecoder, LLMEngine]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later requests include queueing behind earlier speculative requests."""
+    decoder, _ = make_decoders()
+    clock = 0
+
+    def forward(
+        model: object,
+        cache: object,
+        blocks: object,
+        seq_id: int,
+        tokens: list[int],
+        start: int,
+        first_logit: int,
+        timer: object,
+        force_prefill: bool = False,
+    ) -> Tensor:
+        nonlocal clock
+        clock += 1_000_000_000
+        logits = torch.zeros((1, 4000), device="cuda")
+        logits[0, 7] = 1
+        return logits
+
+    monkeypatch.setattr(decoder, "_forward", forward)
+    monkeypatch.setattr("nano_infer.serving.speculative.time.perf_counter_ns", lambda: clock)
+    result = decoder.generate([[1, 2], [3, 4]], SamplingParams(max_new_tokens=1))
+    assert [generation.ttft_ms for generation in result.generations] == [1000.0, 2000.0]
+
+
 def test_rejection_probability_is_min_one_p_over_q() -> None:
     target = torch.tensor([0.2, 0.8], device="cuda").expand(20000, -1)
     draft = torch.tensor([0.5, 0.5], device="cuda").expand(20000, -1)

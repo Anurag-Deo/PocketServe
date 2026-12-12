@@ -62,12 +62,15 @@ def test_every_figure_and_table_is_written(tmp_path: Path) -> None:
         "peak_vram_mb": 5000.0,
         "wasted_kv_pct": 10.0,
         "wikitext_ppl": 10.0,
+        "wikitext_ppl_scope": "full_stream",
+        "max_concurrent_requests": 8,
         "num_kv_blocks": 100,
         "weights_mb": 3000.0,
         "kv_cache_mb": 1800.0,
         "kv_live_mb": 1500.0,
         "prefix_cache_hit_pct": 50.0,
-        "itl_timeline_ms": [10.0, 11.0],
+        "itl_timeline_ms": [[80, 10.0], [81, 11.0]],
+        "arrival_step": 80,
     }
     a_ids = (
         "A0",
@@ -105,6 +108,14 @@ def test_every_figure_and_table_is_written(tmp_path: Path) -> None:
         [
             {**common, "stage_id": stage, "track": "B", "variant": {"concurrency": 16}}
             for stage in b_ids
+        ]
+        + [
+            {
+                **common,
+                "stage_id": "B11a",
+                "track": "B",
+                "variant": {"workload": "shared_prefix"},
+            }
         ],
     )
     _write_lines(
@@ -160,7 +171,7 @@ def test_every_figure_and_table_is_written(tmp_path: Path) -> None:
     concurrency = (tmp_path / "figures" / "fig06_throughput_latency.svg").read_text(
         encoding="utf-8"
     )
-    assert "B10 (concurrency)" in concurrency
+    assert "B10" in concurrency and "Observed peak concurrent requests" in concurrency
     assert "end-to-end" in concurrency
 
 
@@ -200,7 +211,191 @@ def test_baseline_requires_matching_domain_flags_and_median() -> None:
     ]
     baseline = _baseline(row, rows, "A6p")
     assert baseline is not None and baseline["decode_tok_s"] == 20.0
-    assert _baseline(row, rows[2:], "A6p") is None
+    assert _baseline(row, rows[3:], "A6p") is None
+
+
+def test_outcome_metadata_does_not_break_baseline_or_repeat_matching() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import _baseline, figure_speculation
+
+    config = {"quant": "bf16", "spec_decode": False}
+    workload = {"domain": "code", "temperature": 0.0}
+    baseline = {
+        "stage_id": "A6p",
+        "cumulative": True,
+        "config_flags": config,
+        "variant": {**workload, "oracle_exact_match_pct": 100.0, "oracle_near_ties": 0},
+        "decode_tok_s": 10.0,
+    }
+    row = {
+        "stage_id": "A12",
+        "cumulative": True,
+        "config_flags": {**config, "spec_decode": True, "spec_k": 4},
+        "variant": {**workload, "spec_k": 4, "oracle_exact_match_pct": 99.0,
+                    "oracle_near_ties": 1, "spec_agreement_pct": 100.0},
+        "decode_tok_s": 20.0,
+    }
+    repeat = {**row, "variant": {**row["variant"], "oracle_near_ties": 2}, "decode_tok_s": 40.0}
+    assert _baseline(row, [baseline], "A6p") is not None
+    fig = figure_speculation([baseline, row, repeat], "GPU")
+    assert fig is not None
+    assert list(fig.axes[0].lines[0].get_ydata()) == [3.0]
+    plt.close(fig)
+
+
+def test_isolated_baseline_uses_matching_control_configuration() -> None:
+    from viz.generate_blog_assets import table_track_a
+
+    common = {"gpu_name": "GPU", "track": "A", "prompt_len": 128, "batch_size": 1}
+    rows = [
+        {
+            **common,
+            "stage_id": "A2",
+            "cumulative": True,
+            "config_flags": {"compile": "none"},
+            "decode_tok_s": 100.0,
+        },
+        {
+            **common,
+            "stage_id": "A3",
+            "cumulative": False,
+            "config_flags": {"compile": "inductor"},
+            "decode_tok_s": 80.0,
+        },
+    ]
+    assert "0.80" in table_track_a(rows)
+    assert "unavailable" in table_track_a(rows[1:])
+
+
+def test_concurrency_uses_observed_peak_and_separates_configurations() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_concurrency
+
+    common = {
+        "stage_id": "B8",
+        "cumulative": True,
+        "config_flags": {"scheduler": "static"},
+        "e2e_p99_ms": 10.0,
+    }
+    rows = [
+        {**common, "batch_size": 4, "variant": {"concurrency": 16},
+         "max_concurrent_requests": 3, "total_tok_s": 10.0},
+        {**common, "batch_size": 4, "variant": {"concurrency": 16},
+         "max_concurrent_requests": 5, "total_tok_s": 20.0},
+        {**common, "batch_size": 8, "variant": {"concurrency": 16},
+         "max_concurrent_requests": 7, "total_tok_s": 30.0},
+        {**common, "batch_size": 8, "variant": {"workload": "shared_prefix"},
+         "max_concurrent_requests": 8, "total_tok_s": 999.0},
+        {**common, "batch_size": 8, "variant": {"workload": "interruption"},
+         "total_tok_s": 999.0},
+    ]
+    fig = figure_concurrency(rows, "GPU")
+    assert fig is not None
+    lines = fig.axes[0].lines
+    assert len(lines) == 2
+    assert sorted((list(line.get_xdata()), list(line.get_ydata())) for line in lines) == [
+        ([4.0], [15.0]),
+        ([7.0], [30.0]),
+    ]
+    assert any("batch 4" in line.get_label() for line in lines)
+    plt.close(fig)
+
+
+def test_timeline_uses_recorded_steps_and_arrival() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_itl
+
+    fig = figure_itl(
+        [{"stage_id": "B11b", "itl_timeline_ms": [[79, 1.0], [81, 9.0]], "arrival_step": 80}],
+        "GPU",
+    )
+    assert fig is not None
+    assert list(fig.axes[0].lines[0].get_xdata()) == [79, 81]
+    assert list(fig.axes[0].lines[1].get_xdata()) == [80, 80]
+    plt.close(fig)
+
+
+def test_quality_and_prefix_require_matching_workload_scope() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_prefix, figure_speed_quality
+
+    quality = {"stage_id": "A6", "decode_tok_s": 20.0, "wikitext_ppl": 9.0}
+    assert figure_speed_quality([{**quality, "wikitext_ppl_scope": "quick_32_windows"}], "GPU") is None
+    fig = figure_speed_quality([{**quality, "wikitext_ppl_scope": "full_stream"}], "GPU")
+    assert fig is not None
+    plt.close(fig)
+    prefix = {"stage_id": "B11a", "prefix_cache_hit_pct": 20.0, "ttft_ms": 10.0}
+    assert figure_prefix([{**prefix, "variant": {"concurrency": 8}}], "GPU") is None
+    fig = figure_prefix([{**prefix, "variant": {"workload": "shared_prefix"}}], "GPU")
+    assert fig is not None
+    plt.close(fig)
+
+
+def test_speculation_keeps_distinct_curves_and_aggregates_repeats() -> None:
+    import matplotlib.pyplot as plt
+
+    from viz.generate_blog_assets import figure_speculation
+
+    rows = []
+    for quant, temperature, cumulative in (("bf16", 0.0, True), ("int4_triton", 1.0, False)):
+        config = {"quant": quant, "spec_decode": False}
+        variant = {"domain": "code", "temperature": temperature}
+        rows.append(
+            {"stage_id": "A6p", "cumulative": cumulative, "config_flags": config,
+             "variant": variant, "decode_tok_s": 10.0}
+        )
+        for k in (2, 4):
+            for speed in (20.0, 40.0):
+                rows.append(
+                    {"stage_id": "A12", "cumulative": cumulative,
+                     "config_flags": {**config, "spec_decode": True, "spec_k": k},
+                     "variant": {**variant, "spec_k": k}, "decode_tok_s": speed}
+                )
+    fig = figure_speculation(rows, "GPU")
+    assert fig is not None
+    lines = fig.axes[0].lines[:2]
+    assert len(lines) == 2
+    assert all(
+        list(line.get_xdata()) == [2.0, 4.0] and list(line.get_ydata()) == [3.0, 3.0]
+        for line in lines
+    )
+    assert any("bf16" in line.get_label() and "0.0" in line.get_label() for line in lines)
+    assert any("int4_triton" in line.get_label() and "isolated" in line.get_label() for line in lines)
+    plt.close(fig)
+
+
+def test_speculation_does_not_draw_without_matching_control() -> None:
+    from viz.generate_blog_assets import figure_speculation, table_failures
+
+    variant = {"domain": "code", "temperature": 0.0}
+    rows = [
+        {"stage_id": "A6p", "config_flags": {"quant": "bf16"},
+         "variant": variant, "decode_tok_s": 10.0},
+        {"stage_id": "A12", "config_flags": {"quant": "int4_triton", "spec_k": 4},
+         "variant": {**variant, "spec_k": 4}, "decode_tok_s": 20.0},
+    ]
+    assert figure_speculation(rows, "GPU") is None
+    assert "Baseline unavailable" in table_failures(rows, [], [], {})
+
+
+def test_tables_show_configuration_and_skip_unevaluated_gate() -> None:
+    from viz.generate_blog_assets import table_failures, table_track_a, table_track_b
+
+    row = {
+        "stage_id": "Ref",
+        "run_id": "run-123",
+        "cumulative": False,
+        "config_flags": {"int4_group_size": 64, "int4_method": "awq"},
+        "passed_gate": None,
+    }
+    for table in (table_track_a([row]), table_track_b([row])):
+        assert "run-123" in table and "int4_group_size" in table and "64" in table and "awq" in table
+        assert "Configuration" in table and "Cumulative" in table
+    assert "Correctness gate failed" not in table_failures([row], [], [], {})
 
 
 def test_failures_reports_slower_ladder_stage_and_unavailable_baseline() -> None:
