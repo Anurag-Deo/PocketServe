@@ -1,8 +1,8 @@
 {
   "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
-  "copy_bandwidth_gbs": 328.034852857469,
-  "bf16_tflops": 38.24903411219018,
-  "fp8_tflops": 133.01836017023362,
+  "copy_bandwidth_gbs": 325.94854329696653,
+  "bf16_tflops": 43.42614144170536,
+  "fp8_tflops": 86.69093344484739,
   "scaled_mm_supported": true,
   "sdpa_backends": [
     "FLASH_ATTENTION",
@@ -14,7 +14,8 @@
   "triton_version": "3.9.0",
   "bf16_weight_bytes": 3441149952,
   "int4_weight_bytes": 1371260928,
-  "roofline_bf16_tok_s": 95.327102112134,
-  "roofline_int4_tok_s": 239.2213226230486,
-  "sdpa_decode_kernel": "void pytorch_flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 64, 128, 4, cutlass::bfloat16_t> >, false, false, false, false, true, false, true, false>(pytorch_flash::Flash_fwd_params) (supported backends: FLASH_ATTENTION, EFFICIENT_ATTENTION, MATH, CUDNN_ATTENTION)"
+  "roofline_bf16_tok_s": 94.72081944802345,
+  "roofline_int4_tok_s": 237.69986925272224,
+  "sdpa_decode_kernel": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>) (per-row Boolean mask; supported backends: EFFICIENT_ATTENTION, MATH, CUDNN_ATTENTION; unsupported backends: FLASH_ATTENTION: No available kernel. Aborting execution.)",
+  "gpu_memory_bytes": 8518369280
 }
