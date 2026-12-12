@@ -607,10 +607,12 @@ def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
         workload,
     ), group in groups.items():
         points = sorted((k, statistics.median(values)) for k, values in group.items())
+        config_key = _config_key(json.loads(config))
+        workload_key = _config_key([variant, workload])
         label = (
             f"{domain} · {quant} · temperature {temperature}"
             f" · {'cumulative' if cumulative else 'isolated'}"
-            f" · config {_config_key(json.loads(config))} · workload {_config_key([variant, workload])}"
+            f" · config {config_key} · workload {workload_key}"
         )
         ax.plot([p[0] for p in points], [p[1] for p in points], marker="o", label=label)
     ax.axhline(1, color=PALETTE[-1], linestyle="--", linewidth=1)
