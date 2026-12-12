@@ -73,6 +73,20 @@ def _is_unsupported(exc: RuntimeError) -> bool:
     )
 
 
+def _sdpa_unavailable(exc: RuntimeError) -> bool:
+    """Recognize backend selection failures without hiding CUDA execution errors."""
+    message = str(exc).lower()
+    return _is_unsupported(exc) or any(
+        phrase in message
+        for phrase in (
+            "no available kernel",
+            "no suitable kernel",
+            "no viable backend",
+            "no available backend",
+        )
+    )
+
+
 def _sdpa_probe() -> tuple[list[str], str, str]:
     shapes = [(_attention_inputs(128, 128), True), (_attention_inputs(1, 4096), False)]
     backends = [
@@ -82,6 +96,7 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
         SDPBackend.CUDNN_ATTENTION,
     ]
     supported_by_shape: list[list[str]] = []
+    unsupported_by_shape: list[list[str]] = []
     default_kernels: list[str] = []
     for (q, k, v), causal in shapes:
         mask = (
@@ -90,6 +105,7 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
             else torch.ones((q.shape[0], 1, 1, k.shape[2]), device=q.device, dtype=torch.bool)
         )
         supported: list[str] = []
+        unsupported: list[str] = []
         for backend in backends:
             try:
                 with sdpa_kernel(backend):
@@ -98,28 +114,43 @@ def _sdpa_probe() -> tuple[list[str], str, str]:
                     )
                     torch.cuda.synchronize()
             except RuntimeError as exc:
-                if not _is_unsupported(exc):
+                if not _sdpa_unavailable(exc):
                     raise
+                unsupported.append(f"{str(backend).split('.')[-1]}: {exc}")
                 continue
             supported.append(str(backend).split(".")[-1])
         supported_by_shape.append(supported)
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, enable_gqa=True, is_causal=causal
-            )
-            torch.cuda.synchronize()
-        events = prof.events()
-        if events is None:
-            raise RuntimeError("Profiler did not capture SDPA events")
-        kernels = [event.name for event in events if event.device_type.name == "CUDA"]
-        if not kernels:
-            raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
-        default_kernels.append(kernels[0])
+        unsupported_by_shape.append(unsupported)
+        try:
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, enable_gqa=True, is_causal=causal
+                )
+                torch.cuda.synchronize()
+            events = prof.events()
+            if events is None:
+                raise RuntimeError("Profiler did not capture SDPA events")
+            kernels = [event.name for event in events if event.device_type.name == "CUDA"]
+            if not kernels:
+                raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
+            kernel = kernels[0]
+            if any("_scaled_dot_product_attention_math" in event.name for event in events):
+                kernel = f"MATH: {kernel}"
+            default_kernels.append(kernel)
+        except RuntimeError as exc:
+            if not _sdpa_unavailable(exc):
+                raise
+            default_kernels.append(f"unsupported: {exc}")
+    prefill = default_kernels[0]
+    if unsupported_by_shape[0]:
+        prefill += f" (unsupported backends: {'; '.join(unsupported_by_shape[0])})"
     decode = (
         f"{default_kernels[1]} (per-row Boolean mask; supported backends: "
-        f"{', '.join(supported_by_shape[1])})"
+        f"{', '.join(supported_by_shape[1]) or 'none'}"
     )
-    return supported_by_shape[0], default_kernels[0], decode
+    if unsupported_by_shape[1]:
+        decode += f"; unsupported backends: {'; '.join(unsupported_by_shape[1])}"
+    return supported_by_shape[0], prefill, decode + ")"
 
 
 def _copy_bandwidth() -> float:
