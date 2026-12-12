@@ -1,0 +1,78 @@
+"""Integration tests for the paged KV cache."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.gpu
+
+
+def test_paged_cache_equals_static_cache() -> None:
+    """A two-pass ragged batch matches static causal attention."""
+    from nano_infer.config import ModelConfig
+    from nano_infer.model.attention import AttentionPlan
+    from nano_infer.model.kv_cache import StaticKVCache
+    from nano_infer.model.paged_cache import PagedKVCache
+
+    torch.manual_seed(17)
+    config = ModelConfig("test", 128, 1, 4, 2, 32, 128, 128, 1e-6, 10000.0, False)
+    device = torch.device("cuda")
+    paged = PagedKVCache(config, device, 4)
+    static = StaticKVCache(config, device, 2, 48)
+    table = torch.tensor([[0, -1, -1], [1, 2, 3]], device=device, dtype=torch.int32)
+    for past, lengths, slots in [
+        ([0, 0], [1, 20], [0, *range(16, 36)]),
+        ([1, 20], [0, 20], list(range(36, 56))),
+    ]:
+        count = sum(lengths)
+        q = torch.randn((count, 4, 32), device=device, dtype=torch.bfloat16)
+        k = torch.randn((count, 2, 32), device=device, dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        paged_plan = AttentionPlan(
+            past_lens=torch.tensor(past, device=device),
+            tok_lens=torch.tensor(lengths, device=device),
+            cu_seqlens=torch.tensor([0, lengths[0], count], device=device),
+            logit_positions=torch.tensor([], device=device, dtype=torch.int64),
+            block_tables=table,
+            slot_mapping=torch.tensor(slots, device=device),
+        )
+        static_plan = replace(paged_plan, cache_rows=torch.tensor([0, 1], device=device))
+        paged.store(0, k, v, paged_plan)
+        static.store(0, k, v, static_plan)
+        actual = paged.attention(q, k, v, 0, paged_plan, "triton")
+        expected = static.attention(q, k, v, 0, static_plan, "sdpa")
+        # The observed BF16 SDPA difference reaches one 0.0078125 output step.
+        torch.testing.assert_close(actual.float(), expected.float(), atol=0.008, rtol=0)
+
+
+def test_decode_attention_captures_in_cuda_graph() -> None:
+    """Decode metadata keeps graph capture free of host synchronizations."""
+    from nano_infer.config import ModelConfig
+    from nano_infer.model.attention import AttentionPlan
+    from nano_infer.model.paged_cache import PagedKVCache
+
+    config = ModelConfig("test", 128, 1, 4, 2, 32, 128, 128, 1e-6, 10000.0, False)
+    device = torch.device("cuda")
+    cache = PagedKVCache(config, device, 1)
+    q = torch.randn((2, 4, 32), device=device, dtype=torch.bfloat16)
+    k = torch.randn((2, 2, 32), device=device, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    plan = AttentionPlan(
+        past_lens=torch.tensor([0, 0], device=device),
+        tok_lens=torch.tensor([1, 0], device=device),
+        cu_seqlens=torch.tensor([0, 1, 1], device=device),
+        logit_positions=torch.tensor([0], device=device),
+        block_tables=torch.tensor([[0], [-1]], device=device, dtype=torch.int32),
+        slot_mapping=torch.tensor([0, -1], device=device),
+        is_decode=True,
+    )
+    cache.store(0, k, v, plan)
+    expected = cache.attention(q, k, v, 0, plan, "triton")
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = cache.attention(q, k, v, 0, plan, "triton")
+    graph.replay()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual[1], torch.zeros_like(actual[1]), rtol=0, atol=0)

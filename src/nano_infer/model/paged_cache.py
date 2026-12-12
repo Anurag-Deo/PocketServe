@@ -1,0 +1,68 @@
+"""Paged KV cache backed by Triton storage and attention kernels."""
+
+import torch
+from torch import Tensor
+
+from nano_infer.config import AttnBackend, ModelConfig
+from nano_infer.kernels.kv_cache_triton import store_paged
+from nano_infer.kernels.paged_attn_triton import paged_decode_attention
+from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+from nano_infer.model.attention import AttentionPlan
+
+
+class PagedKVCache:
+    """Store all layers' K and V in a shared pool of fixed-size blocks."""
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        device: torch.device,
+        num_blocks: int,
+        dtype: torch.dtype = torch.bfloat16,
+        block_size: int = 16,
+    ) -> None:
+        """Allocate the physical block pool for all model layers."""
+        if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise ValueError(f"unsupported paged KV dtype: {dtype}")
+        if num_blocks < 1 or block_size < 1:
+            raise ValueError("num_blocks and block_size must be positive")
+        self.pool = torch.zeros(
+            (config.num_layers, 2, num_blocks, block_size, config.num_kv_heads, config.head_dim),
+            device=device,
+            dtype=dtype,
+        )
+
+    @property
+    def num_blocks(self) -> int:
+        """Return the number of physical blocks in the pool."""
+        return self.pool.shape[2]
+
+    def reset(self) -> None:
+        """Clear the cached keys and values."""
+        self.pool.zero_()
+
+    def store(self, layer: int, k: Tensor, v: Tensor, plan: AttentionPlan) -> None:
+        """Write this pass's keys and values to its assigned slots."""
+        if plan.slot_mapping is None:
+            raise ValueError("paged attention requires slot_mapping")
+        store_paged(self.pool, layer, k, v, plan.slot_mapping)
+
+    def attention(
+        self, q: Tensor, k: Tensor, v: Tensor, layer: int, plan: AttentionPlan, backend: AttnBackend
+    ) -> Tensor:
+        """Read stored KV through the block table using paged Triton attention."""
+        if backend != "triton":
+            raise ValueError("paged KV cache requires the triton attention backend")
+        if plan.block_tables is None:
+            raise ValueError("paged attention requires block_tables")
+        key_cache, value_cache = self.pool[layer, 0], self.pool[layer, 1]
+        is_decode = plan.is_decode
+        if is_decode is None:
+            is_decode = bool(torch.all(plan.tok_lens == 1))
+        if is_decode:
+            return paged_decode_attention(
+                q, key_cache, value_cache, plan.block_tables, plan.past_lens + plan.tok_lens
+            )
+        return paged_prefill_attention(
+            q, key_cache, value_cache, plan.block_tables, plan.past_lens, plan.cu_seqlens
+        )
