@@ -1,0 +1,15 @@
+A0: {kv_cache: none, attn_backend: eager}
+A1: {kv_cache: static, attn_backend: eager}
+A2: &a2 {kv_cache: static, attn_backend: sdpa}
+A3: &a3 {<<: *a2, compile: inductor}
+A4: &a4 {<<: *a3, cuda_graph: true}
+A5: &a5 {<<: *a4, triton_fusions: [rmsnorm, qknorm_rope, swiglu]}
+A5A: {<<: *a4, triton_fusions: [rmsnorm]}
+A5B: {<<: *a4, triton_fusions: [qknorm_rope]}
+A5C: {<<: *a4, triton_fusions: [swiglu]}
+A6n: {<<: *a5, compile: none, quant: int4_naive}
+A6: &a6 {<<: *a5, quant: int4_triton}
+A6c: {<<: *a5, quant: fp8}
+A7: {<<: *a5, kv_cache: paged, attn_backend: triton, kv_dtype: fp8}
+A6p: &a6p {<<: *a6, kv_cache: paged, attn_backend: triton}
+A12: {<<: *a6p, spec_decode: true}

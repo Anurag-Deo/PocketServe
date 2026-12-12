@@ -46,6 +46,11 @@ def test_load_synthetic_checkpoint_with_tied_output(tmp_path: Path) -> None:
     assert torch.equal(gate_up[:, 0], torch.tensor([4] * 3 + [5] * 3, dtype=torch.bfloat16))
     assert weights["lm_head.weight"].data_ptr() == weights["model.embed_tokens.weight"].data_ptr()
     assert all(t.dtype == torch.bfloat16 and t.device.type == "cpu" for t in weights.values())
+    separate = load_weights(tmp_path, torch.device("cpu"), fuse_projections=False)
+    for key in tensors:
+        assert torch.equal(separate[key], tensors[key].bfloat16())
+    assert prefix + "self_attn.qkv_proj.weight" not in separate
+    assert prefix + "mlp.gate_up_proj.weight" not in separate
 
 
 @pytest.fixture(scope="module", params=["Qwen/Qwen3-1.7B", "Qwen/Qwen3-0.6B"])

@@ -92,6 +92,24 @@ def test_unknown_backend_is_rejected() -> None:
         config.validate()
 
 
+@pytest.mark.parametrize("cache", ["none", "static", "static_cat"])
+def test_triton_attention_requires_paged_cache(cache: str) -> None:
+    """Reject reference caches with the paged-only attention backend."""
+    with pytest.raises(ValueError, match=r"attn_backend.*kv_cache|kv_cache.*attn_backend"):
+        replace(EngineConfig(), kv_cache=cache, attn_backend="triton").validate()  # type: ignore[arg-type]
+
+
+def test_stage_resources_do_not_depend_on_module_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installed stage tables remain available outside the checkout."""
+    import nano_infer.config as config_module
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_module, "__file__", str(tmp_path / "installed" / "config.py"))
+    assert EngineConfig.for_stage("A0").kv_cache == "none"
+
+
 @pytest.mark.parametrize(
     "flags",
     [

@@ -2,6 +2,8 @@
 
 import json
 from dataclasses import dataclass, fields
+from importlib.resources import files
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Literal, cast, get_args
 
@@ -111,6 +113,8 @@ class EngineConfig:
             raise ValueError("scheduler=continuous requires kv_cache=paged")
         if self.kv_cache == "paged" and self.attn_backend != "triton":
             raise ValueError("kv_cache=paged requires attn_backend=triton")
+        if self.attn_backend == "triton" and self.kv_cache != "paged":
+            raise ValueError("attn_backend=triton requires kv_cache=paged")
         if self.kv_dtype != "bf16" and self.kv_cache != "paged":
             raise ValueError("kv_dtype != bf16 requires kv_cache=paged")
         if self.chunked_prefill and self.scheduler != "continuous":
@@ -124,8 +128,8 @@ class EngineConfig:
 
     @classmethod
     def for_stage(cls, stage_id: str) -> "EngineConfig":
-        """Load the named stage from the repository's ablation tables."""
-        stages = load_stage_configs(Path(__file__).resolve().parents[2] / "configs")
+        """Load the named stage from the packaged ablation tables."""
+        stages = _load_stage_configs(files("nano_infer").joinpath("configs"))
         try:
             return stages[stage_id]
         except KeyError:
@@ -133,11 +137,16 @@ class EngineConfig:
 
 
 def load_stage_configs(configs_dir: Path) -> dict[str, EngineConfig]:
-    """Read and validate the stage mappings in both ablation tables."""
+    """Read and validate external stage mappings in both ablation tables."""
+    return _load_stage_configs(configs_dir)
+
+
+def _load_stage_configs(configs_dir: Traversable) -> dict[str, EngineConfig]:
+    """Read stage tables from filesystem paths or package resources."""
     stages: dict[str, EngineConfig] = {}
     valid_fields = {field.name for field in fields(EngineConfig)}
     for filename in ("ablations_track_a.yaml", "ablations_track_b.yaml"):
-        data = yaml.safe_load((configs_dir / filename).read_text())
+        data = yaml.safe_load(configs_dir.joinpath(filename).read_text(encoding="utf-8"))
         for stage, values in data.items():
             if stage in stages:
                 raise ValueError(f"Duplicate stage_id: {stage}")

@@ -1,6 +1,6 @@
 """Qwen3 inference model with packed causal attention."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -19,6 +19,7 @@ class ModelOptions:
     quant: QuantMode = "bf16"
     int4_group_size: int = 128
     attn_backend: AttnBackend = "sdpa"
+    fuse_projections: bool = True
 
     @classmethod
     def from_engine(cls, config: EngineConfig) -> "ModelOptions":
@@ -29,13 +30,23 @@ class ModelOptions:
 class _QwenLayer(nn.Module):
     """One Qwen3 transformer layer."""
 
-    def __init__(self, config: ModelConfig, weights: dict[str, Tensor], index: int) -> None:
+    def __init__(
+        self, config: ModelConfig, weights: dict[str, Tensor], index: int, fuse: bool
+    ) -> None:
         super().__init__()
         self.config = config
         prefix = f"model.layers.{index}."
-        self.qkv = Linear(weights[prefix + "self_attn.qkv_proj.weight"])
+        self.fuse_projections = fuse
+        if fuse:
+            self.qkv = Linear(weights[prefix + "self_attn.qkv_proj.weight"])
+            self.gate_up = Linear(weights[prefix + "mlp.gate_up_proj.weight"])
+        else:
+            self.q_proj = Linear(weights[prefix + "self_attn.q_proj.weight"])
+            self.k_proj = Linear(weights[prefix + "self_attn.k_proj.weight"])
+            self.v_proj = Linear(weights[prefix + "self_attn.v_proj.weight"])
+            self.gate_proj = Linear(weights[prefix + "mlp.gate_proj.weight"])
+            self.up_proj = Linear(weights[prefix + "mlp.up_proj.weight"])
         self.out = Linear(weights[prefix + "self_attn.o_proj.weight"])
-        self.gate_up = Linear(weights[prefix + "mlp.gate_up_proj.weight"])
         self.down = Linear(weights[prefix + "mlp.down_proj.weight"])
         self.input_norm = nn.Parameter(
             weights[prefix + "input_layernorm.weight"], requires_grad=False
@@ -61,10 +72,12 @@ class _QwenLayer(nn.Module):
         cfg = self.config
         residual = x
         x = rms_norm(x, self.input_norm, cfg.rms_norm_eps)
-        projection = self.qkv(x)
         q_size = cfg.num_query_heads * cfg.head_dim
         kv_size = cfg.num_kv_heads * cfg.head_dim
-        q, k, v = projection.split((q_size, kv_size, kv_size), dim=-1)
+        if self.fuse_projections:
+            q, k, v = self.qkv(x).split((q_size, kv_size, kv_size), dim=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         q = q.reshape(-1, cfg.num_query_heads, cfg.head_dim)
         k = k.reshape(-1, cfg.num_kv_heads, cfg.head_dim)
         v = v.reshape(-1, cfg.num_kv_heads, cfg.head_dim)
@@ -76,7 +89,11 @@ class _QwenLayer(nn.Module):
         x = residual + self.out(attended.reshape(-1, q_size))
         residual = x
         x = rms_norm(x, self.post_norm, cfg.rms_norm_eps)
-        return residual + self.down(swiglu(self.gate_up(x)))
+        if self.fuse_projections:
+            activated = swiglu(self.gate_up(x))
+        else:
+            activated = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        return residual + self.down(activated)
 
 
 class Qwen3Model(nn.Module):
@@ -100,7 +117,10 @@ class Qwen3Model(nn.Module):
             weights["model.embed_tokens.weight"], freeze=True
         )
         self.layers = nn.ModuleList(
-            [_QwenLayer(config, weights, i) for i in range(config.num_layers)]
+            [
+                _QwenLayer(config, weights, i, options.fuse_projections)
+                for i in range(config.num_layers)
+            ]
         )
         self.norm = nn.Parameter(weights["model.norm.weight"], requires_grad=False)
         self.lm_head = Linear(weights["lm_head.weight"])
@@ -109,6 +129,11 @@ class Qwen3Model(nn.Module):
         self, input_ids: Tensor, positions: Tensor, plan: AttentionPlan, kv: KVCache
     ) -> Tensor:
         """Return float32 logits at the requested packed token positions."""
+        if plan.is_decode is None:
+            is_decode = input_ids.numel() == plan.tok_lens.numel() and bool(
+                (plan.tok_lens == 1).all().item()
+            )
+            plan = replace(plan, is_decode=is_decode)
         x = self.embedding(input_ids)
         for i, layer in enumerate(self.layers):
             x = layer(x, positions, plan, kv, i, self.options.attn_backend)
