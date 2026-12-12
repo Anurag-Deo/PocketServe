@@ -50,5 +50,6 @@ reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --import-mode=importlib"
+pythonpath = ["."]
 markers = ["gpu: the test needs the GPU and holds the benchmark lock while it runs"]
