@@ -38,8 +38,6 @@ def run_matrix(stage_id: str) -> tuple[StageRun, ...]:
                 flags["triton_fusions"] = frozenset()
             runs.append(StageRun(False, flags))
         return (cumulative, *runs)
-    if stage_id == "A3":
-        return (cumulative, StageRun(False, {}))
     if stage_id == "A4":
         return (cumulative, StageRun(False, {"compile": "none"}))
     if stage_id in {"A7", "A6p", "A12"}:
@@ -49,10 +47,8 @@ def run_matrix(stage_id: str) -> tuple[StageRun, ...]:
                 False, {"compile": "none", "cuda_graph": False, "triton_fusions": frozenset()}
             ),
         )
-    if stage_id == "B9":
-        return (cumulative, StageRun(False, {}))
     if stage_id == "B10":
-        return (cumulative, StageRun(False, {}))
+        return (cumulative, StageRun(False, {"cuda_graph": False}))
     if stage_id == "B11a":
         return (cumulative, StageRun(False, {"scheduler": "static", "cuda_graph": False}))
     if stage_id == "B11b":

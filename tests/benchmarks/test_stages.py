@@ -56,12 +56,21 @@ def test_isolated_matrix_contains_cache_and_fusion_comparisons() -> None:
         assert all(run.flags["cuda_graph"] is False for run in runs)
 
 
-def test_run_matrix_emits_valid_effective_configs() -> None:
-    """Each advertised isolated or cumulative variant is accepted by the engine."""
+def test_run_matrix_emits_distinct_valid_effective_configs() -> None:
+    """An isolated variant must not spend another run on the cumulative configuration."""
     for stage_id in STAGES:
-        for run in run_matrix(stage_id):
-            config = run_ablation._configure(stage_id, run.flags)
+        configs = [run_ablation._configure(stage_id, run.flags) for run in run_matrix(stage_id)]
+        assert len(set(configs)) == len(configs), stage_id
+        for config in configs:
             config.validate()
+
+
+def test_b10_compares_continuous_batching_with_and_without_graphs() -> None:
+    """Hold scheduler and cache behavior fixed when measuring the graph contribution."""
+    cumulative, isolated = [run_ablation._configure("B10", run.flags) for run in run_matrix("B10")]
+    assert cumulative.cuda_graph and not isolated.cuda_graph
+    assert isolated == run_ablation._configure("B10", {"cuda_graph": False})
+    assert isolated.scheduler == "continuous"
 
 
 def test_parse_overrides() -> None:
