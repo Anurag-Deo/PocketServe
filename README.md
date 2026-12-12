@@ -94,14 +94,17 @@ uv run python benchmarks/profile_step.py --stage A4 --out results/traces/A4.json
 
 ## Results
 
-Generated, never hand-edited:
+Generated from the recorded runs:
 
-- `results/tables/track_a.md` — the single-stream ladder, stage by stage
-- `results/tables/track_b.md` — serving throughput and latency by configuration
-- `results/tables/what_failed.md` — the stages that lost, including the negative ablations
-- `results/figures/` — the charts for the blog post, as SVG and PNG
-- `results/hardware.json` — this GPU's measured bandwidth, compute and derived rooflines
-- `results/track_a.jsonl`, `results/track_b.jsonl` — every run, with its full configuration and gate result
+- [Track A](results/tables/track_a.md) — single-stream measurements by stage
+- [Track B](results/tables/track_b.md) — serving throughput and latency by configuration
+- [What failed](results/tables/what_failed.md) — measured regressions and gate failures
+- [Figures](results/figures/) — SVG and PNG; the generator skips figures whose source measurements are missing
+- [Hardware probe](results/hardware.json) — measured bandwidth, compute, and derived rooflines
+- [Track A data](results/track_a.jsonl), [Track B data](results/track_b.jsonl) — raw measurements and configurations
+- [vLLM reference data](results/reference/) — per-request BF16 timings, including observed concurrency
+
+The reference sweep submits the same 64 variable-length requests at caps of 1, 4, 8, 16, 32, and 64. Plot observed active requests, not the configured cap: a cap of 64 does not imply 64 simultaneous requests fit in the KV pool. Latency includes queueing for the arrival burst.
 
 ## Correctness gates
 
