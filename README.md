@@ -52,7 +52,7 @@ uv sync --all-groups          # engine, tests, and the Hugging Face oracle build
 ./check.sh                    # ruff format, ruff check, pyright, pytest
 ```
 
-The golden oracle (`results/oracle/oracle.pt`) and all committed results are in the repository, so the checks do not download anything except on the first model run. To rebuild the oracle:
+The golden oracle (`results/oracle/oracle.pt`) is versioned. Checkpoint tests download the Qwen3 weights on first use. To rebuild the oracle:
 
 ```bash
 uv run --group oracle python -m nano_infer.eval.correctness --build-oracle
@@ -61,10 +61,11 @@ uv run --group oracle python -m nano_infer.eval.correctness --build-oracle
 Measure everything:
 
 ```bash
-uv run python benchmarks/hardware_roofline.py          # your GPU's real bandwidth and compute
-uv run python benchmarks/run_ablation.py --all          # every stage and variant
-uv run python viz/generate_blog_assets.py               # tables and figures from the results
+uv run python benchmarks/run_ablation.py --all --refresh-hardware && \
+  uv run python viz/generate_blog_assets.py
 ```
+
+`--refresh-hardware` measures bandwidth and compute before the matrix and records the active GPU. The runner appends to `results/track_a.jsonl` and `results/track_b.jsonl`; move existing logs aside for a fresh experiment. Run GPU tests and benchmarks separately. A failed correctness gate stops that track; an unsupported kernel or capacity limit is recorded separately.
 
 One stage, one variant:
 
@@ -74,11 +75,13 @@ uv run python benchmarks/run_ablation.py --stage A12 --set spec_k=4
 uv run python benchmarks/run_ablation.py --stage B10 --quick   # short prompts, for a smoke check
 ```
 
-Official vLLM on the same prompts (installed separately in `envs/vllm`):
+Official vLLM on the same prompts (installed separately in `envs/vllm`). The reference uses BF16 weights; a comparison against an INT4 PocketServe stage is a comparison of configurations, not an equal-precision kernel comparison.
 
 ```bash
 uv run python benchmarks/compare_external.py --export a6
-envs/vllm/bin/python benchmarks/external_vllm.py --input workloads/a6.json --output results/vllm-a6.json
+envs/vllm/bin/python benchmarks/external_vllm.py \
+  --input workloads/a6.json --output results/vllm-a6.json --concurrency 1 \
+  --per-sequence --streaming
 uv run python benchmarks/compare_external.py --input results/vllm-a6.json --track A --stage A6
 ```
 
@@ -105,5 +108,11 @@ Generated, never hand-edited:
 A stage is not measured until its output is checked:
 
 - **Lossless stages** (KV caching, SDPA, compile, graphs, fusions, serving, speculation) generate 64 greedy tokens on eight fixed prompts and compare them with Hugging Face `transformers`. Divergence is allowed only where the reference's top-two logit margin is smaller than the measured logit noise on the matching prefix; such cases are recorded as near ties with both numbers. BF16 arithmetic reorders enough between two correct implementations that exact ties do occur, and the gate reports them rather than hiding them.
-- **Lossy stages** (INT4, FP8, 8-bit KV) report WikiText-2 perplexity against a BF16 engine measured on the same windows, mean KL divergence over the oracle prompts, and token agreement. The gate catches a broken kernel (perplexity above twice the reference, or mean KL above 1.0); the quality numbers themselves are reported without a bound.
-- Every run records its configuration, GPU clocks, power, temperature and whether the clock dropped by more than 10% while it ran.
+- **Lossy stages** (INT4, FP8, 8-bit KV) report WikiText-2 perplexity, mean KL divergence over the oracle prompts, and token agreement. The full run uses the stored Hugging Face perplexity on the full test stream; quick checks use a BF16 engine on the same subset. The gate requires perplexity below twice the reference and mean KL below 1.0.
+- Each PocketServe run records its configuration, GPU clocks, power, temperature and whether the clock dropped by more than 10% while it ran.
+
+## Reading the timing columns
+
+- **Decode tokens/s** counts output from timed decode steps only. **Output tokens/s** divides generated tokens by workload wall time, including prefill. **Total tokens/s** counts both input and output tokens over that same wall time.
+- **TTFT** is arrival to first token. **ITL** is the gap between successive tokens. **End-to-end latency** is arrival to completion, not first to last token.
+- Compare vLLM and PocketServe using the same workload and the same timing column. A throughput-only reference does not imply a TTFT or ITL measurement.
