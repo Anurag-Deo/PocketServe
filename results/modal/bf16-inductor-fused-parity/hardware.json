@@ -1,0 +1,21 @@
+{
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "copy_bandwidth_gbs": 1469.9313395427362,
+  "bf16_tflops": 383.80083766785293,
+  "fp8_tflops": 674.5753645756716,
+  "scaled_mm_supported": true,
+  "sdpa_backends": [
+    "FLASH_ATTENTION",
+    "EFFICIENT_ATTENTION",
+    "MATH",
+    "CUDNN_ATTENTION"
+  ],
+  "sdpa_default_kernel": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<128, 128, 64, 4, cutlass::bfloat16_t> >, false, true, false, false, true, true, false, false>(pytorch_flash::Flash_fwd_params)",
+  "triton_version": "3.9.0",
+  "bf16_weight_bytes": 3441149952,
+  "int4_weight_bytes": 1371260928,
+  "roofline_bf16_tok_s": 427.1628263942437,
+  "roofline_int4_tok_s": 1071.9559709811379,
+  "sdpa_decode_kernel": "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>, false>(int, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul>) (per-row Boolean mask; supported backends: EFFICIENT_ATTENTION, MATH, CUDNN_ATTENTION; unsupported backends: FLASH_ATTENTION: No available kernel. Aborting execution.)",
+  "gpu_memory_bytes": 102038896640
+}

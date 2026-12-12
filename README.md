@@ -4,7 +4,13 @@ A small LLM inference engine for **Qwen3-1.7B**, written in Python, PyTorch and 
 
 Every optimisation is a flag on one `EngineConfig`. One CLI runs each stage, checks its output against a golden reference, and appends one JSON line of measurements. Every table and figure in the blog post is generated from those lines, so nothing in the write-up is a number someone typed in by hand.
 
-Measured on an **NVIDIA RTX 5070 Laptop GPU** (Blackwell, compute capability 12.0, 8 GB GDDR7) in WSL2.
+## BF16 serving benchmark
+
+PocketServe reached **80.4% of unchanged vLLM 0.35.0 throughput at a concurrency cap of 64**, and at least 80% at all six tested caps. This is one 64-request variable-length workload on **Modal RTX PRO 6000 Blackwell** instances, using the same Qwen3-1.7B checkpoint and BF16 weights and KV cache on both engines. At cap 64, PocketServe served 3,556 output tok/s versus 4,421 for vLLM; P99 end-to-end latency was 3.05 s versus 2.46 s.
+
+[Comparison table](results/modal/bf16-inductor-fused-parity/parity.md) · [Raw PocketServe rows](results/modal/bf16-inductor-fused-parity/track_b.jsonl) · [Unchanged vLLM reference](results/modal/rtx-pro-6000-full/reference/)
+
+Inductor provided most of the measured gain ([without custom fusions](results/modal/bf16-inductor-parity/parity.md)); enabling the existing RMSNorm, QK-Norm+RoPE, and SwiGLU fusions brought the cap-64 case from 79.4% to 80.4%. PocketServe uses paged Triton attention; vLLM uses FlashAttention 2. These are single-run throughput comparisons, not exact kernel or latency parity; the latency clocks have different boundaries (see [Results](#results)). Earlier RTX 5070 Laptop experiments are partial and separate from this comparison.
 
 ## What it implements
 
@@ -66,6 +72,16 @@ uv run python benchmarks/run_ablation.py --all --refresh-hardware && \
 ```
 
 `--refresh-hardware` measures bandwidth and compute before the matrix and records the active GPU. The runner appends to `results/track_a.jsonl` and `results/track_b.jsonl`; move existing logs aside for a fresh experiment. Run GPU tests and benchmarks separately. A failed correctness gate stops that track; an unsupported kernel or capacity limit is recorded separately.
+
+Reproduce the BF16 production configuration on an RTX PRO 6000. The command also runs the other `BMAX` ablations; compare the cumulative variable-workload rows to vLLM:
+
+```bash
+uv run python -m benchmarks.run_ablation --stage BMAX --refresh-hardware \
+  --set quant=bf16 kv_dtype=bf16 compile=inductor cuda_graph=true \
+  kv_cache=paged attn_backend=triton scheduler=continuous prefix_cache=true \
+  chunked_prefill=true block_size=16 max_num_batched_tokens=16384 kv_pool_fraction=0.8 \
+  'triton_fusions=[rmsnorm,qknorm_rope,swiglu]'
+```
 
 One stage, one variant:
 
