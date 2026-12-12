@@ -92,7 +92,7 @@ def build_oracle(model_id: str, results_dir: Path) -> Oracle:
                 top = logits.topk(16)
                 top_ids.append(top.indices.cpu())
                 top_logits.append(top.values.cpu())
-                token = top.indices[0].reshape(1, 1)
+                token = logits.argmax().reshape(1, 1)
                 generated.append(token.item())
             all_tokens.append(generated)
             all_top_ids.append(torch.stack(top_ids))
@@ -145,7 +145,10 @@ def load_oracle(results_dir: Path) -> Oracle:
 
 
 def check_lossless(tokens: Tensor, step_logits: Tensor, oracle: Oracle) -> GateReport:
-    """Compare greedy IDs, accepting only divergences proven to be near ties."""
+    """Compare greedy IDs and report max logit difference across prefill and stored top IDs.
+
+    Near-tie noise uses only the stored top IDs on the matching prefix.
+    """
     if (
         tokens.ndim != 2
         or tokens.shape[0] != oracle.greedy_tokens.shape[0]
@@ -161,8 +164,22 @@ def check_lossless(tokens: Tensor, step_logits: Tensor, oracle: Oracle) -> GateR
     exact_match_pct = 100.0 * (tokens.numel() - mismatches.sum().item()) / tokens.numel()
     top_ids = oracle.step_top_ids[:, : tokens.shape[1]].to(step_logits.device)
     top_logits = oracle.step_top_logits[:, : tokens.shape[1]].to(step_logits.device)
-    differences = (step_logits.gather(-1, top_ids).float() - top_logits.float()).abs()
-    max_diff = differences.max().item()
+    compared_logits = step_logits.gather(-1, top_ids).float()
+    differences = (compared_logits - top_logits.float()).abs()
+    prefill_logits = oracle.prefill_logits.to(step_logits.device).float()
+    prefill = step_logits[:, 0].float()
+    prefill_differences = (prefill - prefill_logits).abs()
+    finite = bool(
+        torch.isfinite(compared_logits).all()
+        and torch.isfinite(top_logits).all()
+        and torch.isfinite(differences).all()
+        and torch.isfinite(prefill).all()
+        and torch.isfinite(prefill_logits).all()
+        and torch.isfinite(prefill_differences).all()
+    )
+    max_diff = (
+        max(differences.max().item(), prefill_differences.max().item()) if finite else float("inf")
+    )
     near_ties = 0
     failures = 0
     details = []
@@ -177,7 +194,7 @@ def check_lossless(tokens: Tensor, step_logits: Tensor, oracle: Oracle) -> GateR
         details.append(
             f"prompt {row} token {first}: margin {margin:.4g}, logit difference {row_diff:.4g}"
         )
-        if row_diff > margin:
+        if finite and row_diff > margin:
             near_ties += 1
         else:
             failures += 1
@@ -186,7 +203,9 @@ def check_lossless(tokens: Tensor, step_logits: Tensor, oracle: Oracle) -> GateR
         f"and {failures} large-margin divergences."
         + (" " + "; ".join(details) + "." if details else "")
     )
-    return GateReport(failures == 0, exact_match_pct, max_diff, near_ties, detail)
+    if not finite:
+        detail += " Non-finite compared logit or difference."
+    return GateReport(finite and failures == 0, exact_match_pct, max_diff, near_ties, detail)
 
 
 def _main() -> None:

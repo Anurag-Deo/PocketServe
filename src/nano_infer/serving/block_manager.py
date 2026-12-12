@@ -24,6 +24,8 @@ class _Sequence:
     blocks: list[int] = field(default_factory=list)
     hashes: list[bytes] = field(default_factory=list)
     verified: int = 0
+    computed: int = 0
+    published: int = 0
 
 
 def _hash_block(parent: bytes, tokens: Sequence[int]) -> bytes:
@@ -46,7 +48,7 @@ class BlockManager:
         self._cached_free: OrderedDict[int, None] = OrderedDict()
         self._refs = [0] * num_blocks
         self._block_hash: dict[int, bytes] = {}
-        self._cache: dict[bytes, int] = {}
+        self._cache: dict[bytes, dict[int, None]] = {}
         self._sequences: dict[int, _Sequence] = {}
         self._queried = 0
         self._hits = 0
@@ -65,7 +67,10 @@ class BlockManager:
     def _forget(self, block: int) -> None:
         digest = self._block_hash.pop(block, None)
         if digest is not None:
-            del self._cache[digest]
+            blocks = self._cache[digest]
+            del blocks[block]
+            if not blocks:
+                del self._cache[digest]
 
     def _take(self) -> int:
         if self._free:
@@ -83,9 +88,16 @@ class BlockManager:
                 self._free.append(block)
 
     def _remember(self, block: int, digest: bytes) -> None:
-        if digest not in self._cache and block not in self._block_hash:
-            self._cache[digest] = block
+        if block not in self._block_hash:
+            self._cache.setdefault(digest, {})[block] = None
             self._block_hash[block] = digest
+
+    def _publish(self, sequence: _Sequence) -> None:
+        limit = min(len(sequence.hashes), sequence.computed // self._block_size)
+        while sequence.published < limit:
+            index = sequence.published
+            self._remember(sequence.blocks[index], sequence.hashes[index])
+            sequence.published += 1
 
     def _extend(self, sequence: _Sequence, token_ids: Sequence[int], cacheable: bool) -> None:
         tokens = list(token_ids)
@@ -98,14 +110,12 @@ class BlockManager:
         offset = old_len % size
         parent = sequence.hashes[-1] if sequence.hashes else b""
         hashes: list[bytes] = []
-        completed_partial: bytes | None = None
 
         if offset:
             partial = sequence.tokens[-offset:] + tokens[: size - offset]
-            if cacheable and len(partial) == size:
+            if self._prefix_cache and cacheable and len(partial) == size:
                 parent = _hash_block(parent, partial)
                 hashes.append(parent)
-                completed_partial = parent
             consumed = min(size - offset, len(tokens))
         else:
             consumed = 0
@@ -116,15 +126,15 @@ class BlockManager:
             chunk = tokens[start : start + size]
             digest = None
             cached = None
-            if cacheable and len(chunk) == size:
+            if self._prefix_cache and cacheable and len(chunk) == size:
                 parent = _hash_block(parent, chunk)
                 digest = parent
                 hashes.append(digest)
-                if self._prefix_cache:
-                    queried += 1
-                    cached = self._cache.get(digest)
-                    if cached is not None:
-                        hits += 1
+                queried += 1
+                candidates = self._cache.get(digest)
+                if candidates:
+                    cached = next(iter(candidates))
+                    hits += 1
             new_blocks.append((digest, chunk, cached))
 
         reserved = {
@@ -136,15 +146,10 @@ class BlockManager:
 
         for block in reserved:
             del self._cached_free[block]
-        if completed_partial is not None and self._prefix_cache:
-            self._remember(sequence.blocks[-1], completed_partial)
-
-        for digest, _, cached in new_blocks:
+        for _, _, cached in new_blocks:
             block = cached if cached is not None else self._take()
             self._refs[block] += 1
             sequence.blocks.append(block)
-            if cached is None and digest is not None and self._prefix_cache:
-                self._remember(block, digest)
         sequence.tokens.extend(tokens)
         sequence.hashes.extend(hashes)
         if cacheable and tokens:
@@ -174,14 +179,24 @@ class BlockManager:
         sequence = self._sequences[seq_id]
         if num_tokens < sequence.verified or num_tokens > len(sequence.tokens):
             raise ValueError("num_tokens must extend the verified prefix within the sequence")
-        size = self._block_size
-        parent = sequence.hashes[-1] if sequence.hashes else b""
-        for index in range(len(sequence.hashes), num_tokens // size):
-            parent = _hash_block(parent, sequence.tokens[index * size : (index + 1) * size])
-            sequence.hashes.append(parent)
-            if self._prefix_cache:
-                self._remember(sequence.blocks[index], parent)
+        if self._prefix_cache:
+            size = self._block_size
+            parent = sequence.hashes[-1] if sequence.hashes else b""
+            for index in range(len(sequence.hashes), num_tokens // size):
+                parent = _hash_block(parent, sequence.tokens[index * size : (index + 1) * size])
+                sequence.hashes.append(parent)
         sequence.verified = num_tokens
+        if self._prefix_cache:
+            self._publish(sequence)
+
+    def mark_computed(self, seq_id: int, num_tokens: int) -> None:
+        """Mark a computed prefix after a forward pass, publishing verified full blocks."""
+        sequence = self._sequences[seq_id]
+        if num_tokens < sequence.computed or num_tokens > len(sequence.tokens):
+            raise ValueError("num_tokens must extend the computed prefix within the sequence")
+        sequence.computed = num_tokens
+        if self._prefix_cache:
+            self._publish(sequence)
 
     def truncate(self, seq_id: int, new_len: int) -> list[int]:
         """Remove trailing tokens and release blocks no longer in the sequence."""
@@ -200,6 +215,8 @@ class BlockManager:
         del sequence.tokens[new_len:]
         del sequence.hashes[new_len // self._block_size :]
         sequence.verified = min(sequence.verified, new_len)
+        sequence.computed = min(sequence.computed, new_len)
+        sequence.published = min(sequence.published, new_len // self._block_size)
         return sequence.blocks.copy()
 
     def free(self, seq_id: int) -> None:

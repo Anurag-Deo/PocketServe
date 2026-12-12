@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from fcntl import LOCK_EX, flock
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import pynvml
 import torch
@@ -17,14 +17,14 @@ LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
 
 
 @contextmanager
-def gpu_lock() -> Iterator[None]:
+def gpu_lock(lock_path: Path = LOCK_PATH) -> Iterator[None]:
     """Hold the GPU exclusively, so concurrent work never distorts a measurement.
 
     The lock file lives in the Linux home directory, where file locking is reliable.
     """
-    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     # Closing the file releases the lock.
-    with LOCK_PATH.open("w") as handle:
+    with lock_path.open("w") as handle:
         flock(handle, LOCK_EX)
         yield
 
@@ -74,6 +74,7 @@ class ResultLine:
     batch_size: int | None = None
     num_requests: int | None = None
     ttft_ms: float | None = None
+    e2e_p99_ms: float | None = None
     tpot_p50_ms: float | None = None
     tpot_p99_ms: float | None = None
     itl_p99_ms: float | None = None
@@ -107,13 +108,25 @@ class ResultLine:
 
     def to_dict(self) -> dict[str, object]:
         """Return JSON-ready fields, omitting measurements that were not taken."""
-        result = {key: value for key, value in asdict(self).items() if value is not None}
+        result = {
+            key: _json_ready(value) for key, value in asdict(self).items() if value is not None
+        }
         if self.gpu_clock_mhz is not None:
             before = self.gpu_clock_mhz.get("before")
             after = self.gpu_clock_mhz.get("after")
             if before is not None and after is not None:
                 result["throttled"] = self.throttled or after < before * 0.9
         return result
+
+
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, (set, frozenset)):
+        return sorted(_json_ready(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    return value
 
 
 def new_run_id() -> str:
@@ -146,6 +159,7 @@ class Hardware:
     int4_weight_bytes: int
     roofline_bf16_tok_s: float
     roofline_int4_tok_s: float
+    sdpa_decode_kernel: str = ""
 
 
 def load_hardware(results_dir: Path) -> Hardware:
