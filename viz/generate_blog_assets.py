@@ -207,7 +207,15 @@ def _ladder_baseline(row: Row, rows: list[Row], metric: str) -> tuple[str | None
     if stage == "A7":
         candidates.append("A6")
     if row.get("cumulative") is False and stage in {
-        "A3", "A4", "A5A", "A5B", "A5C", "A5", "A6n", "A6", "A6c"
+        "A3",
+        "A4",
+        "A5A",
+        "A5B",
+        "A5C",
+        "A5",
+        "A6n",
+        "A6",
+        "A6c",
     }:
         compile_mode = (row.get("config_flags") or {}).get("compile")
         candidates = ["A3" if compile_mode == "inductor" and stage not in {"A3", "A4"} else "A2"]
@@ -416,7 +424,9 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
     for row in rows:
         variant = _workload_variant(row)
         workload = variant.get("workload", row.get("workload"))
-        if workload not in (None, "variable") or (workload is None and "concurrency" not in variant):
+        if workload not in (None, "variable") or (
+            workload is None and "concurrency" not in variant
+        ):
             continue
         if _number(row, "max_concurrent_requests") is None or not any(
             _number(row, metric) is not None for metric in ("total_tok_s", "e2e_p99_ms")
@@ -457,7 +467,9 @@ def figure_concurrency(rows: list[Row], gpu: str) -> Figure | None:
                 value = _number(row, metric)
                 if value is not None:
                     peak = float(row["max_concurrent_requests"])
-                    repeats[json.dumps(_workload_variant(row), sort_keys=True)].append((peak, value))
+                    repeats[json.dumps(_workload_variant(row), sort_keys=True)].append(
+                        (peak, value)
+                    )
             points = sorted(
                 (statistics.median(p[0] for p in values), statistics.median(p[1] for p in values))
                 for values in repeats.values()
@@ -488,8 +500,7 @@ def figure_itl(rows: list[Row], gpu: str) -> Figure | None:
         and isinstance(r.get("itl_timeline_ms"), list)
         and r["itl_timeline_ms"]
         and all(
-            isinstance(point, (list, tuple)) and len(point) == 2
-            for point in r["itl_timeline_ms"]
+            isinstance(point, (list, tuple)) and len(point) == 2 for point in r["itl_timeline_ms"]
         )
     ]
     if not data:
@@ -568,7 +579,10 @@ def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
             {key: value for key, value in variant.items() if key != "spec_k"}, sort_keys=True
         )
         workload_key = json.dumps(
-            [row.get(key) for key in ("gpu_name", "prompt_len", "gen_len", "batch_size", "num_requests")]
+            [
+                row.get(key)
+                for key in ("gpu_name", "prompt_len", "gen_len", "batch_size", "num_requests")
+            ]
         )
         key = (
             domain,
@@ -583,7 +597,15 @@ def figure_speculation(rows: list[Row], gpu: str) -> Figure | None:
     if not groups:
         return None
     fig, ax = plt.subplots(figsize=(9, 5))
-    for (domain, quant, temperature, cumulative, config, variant, workload), group in groups.items():
+    for (
+        domain,
+        quant,
+        temperature,
+        cumulative,
+        config,
+        variant,
+        workload,
+    ), group in groups.items():
         points = sorted((k, statistics.median(values)) for k, values in group.items())
         label = (
             f"{domain} · {quant} · temperature {temperature}"
