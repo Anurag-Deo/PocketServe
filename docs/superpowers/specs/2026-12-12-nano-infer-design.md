@@ -168,9 +168,9 @@ Stage configurations (designer's call). Each stage has one cumulative configurat
 
 - `none` (A0): no cache; the whole sequence is recomputed for every generated token.
 - `static` (A1): pre-allocated `[layers, 2, max_batch, kv_heads, max_seq_len, head_dim]`, written in place at the sequence position, never by concatenation. A dynamic concatenate variant exists only as the comparison measurement for A1.
-- | `paged` (B9 onward): one flat pool `[layers, 2, num_blocks, block_size, kv_heads, head_dim]`. Sequences own lists of block numbers ("block tables"); nothing is ever copied between blocks.
+- `paged` (B9 onward): one flat pool `[layers, 2, num_blocks, block_size, kv_heads, head_dim]`. Sequences own lists of block numbers ("block tables"); nothing is ever copied between blocks.
 - Pool size (designer's call). The free VRAM is read with `torch.cuda.mem_get_info()` after all weights are on the GPU and after one warm-up forward pass of the largest batched step the configuration allows, so that the CUDA context, library workspaces and activation buffers are already allocated. The pool takes 85% of that reading and the remainder stays as headroom. The reading and the pool size in blocks are written into every paged result line.
-- `kv_dtype` `fp8` or `int8` changes the pool's element type. K and V are scaled per head before storage and scaled back when read.
+- `kv_dtype` `fp8` or `int8` changes the pool's element type. `fp8`: K and V are stored as `float8_e4m3fn`, scaled on store and scaled back when read. `int8`: symmetric per token and per head, with one FP16 scale per token and head computed when the token is stored, so nothing already stored is ever revised.
 
 ### 7.3 Triton kernels (`kernels/`)
 
