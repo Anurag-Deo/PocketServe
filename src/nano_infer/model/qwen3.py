@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
 from time import perf_counter
 from typing import Literal, cast
 
@@ -177,7 +178,7 @@ class Qwen3Model(nn.Module):
     ) -> None:
         """Construct the model from already loaded checkpoint tensors."""
         super().__init__()
-        if options.quant not in ("bf16", "int4_naive", "int4_triton"):
+        if options.quant not in ("bf16", "int4_naive", "int4_triton", "fp8"):
             raise ValueError(f"Unsupported model quantization: {options.quant}")
         if options.int4_method not in ("rtn", "awq"):
             raise ValueError(f"Unsupported INT4 method: {options.int4_method}")
@@ -205,7 +206,7 @@ class Qwen3Model(nn.Module):
         self.lm_head = Linear(weights["lm_head.weight"])
         if options.quant != "bf16":
             activations: dict[str, Tensor] = {}
-            if options.int4_method == "awq":
+            if options.quant != "fp8" and options.int4_method == "awq":
                 if not options.calibration_prompts or any(
                     not p for p in options.calibration_prompts
                 ):
@@ -220,7 +221,7 @@ class Qwen3Model(nn.Module):
                     self.options = original_options
             for name, linear in self.linears():
                 scale = None
-                if options.int4_method == "awq":
+                if options.quant != "fp8" and options.int4_method == "awq":
                     assert isinstance(linear.weight, Tensor)
                     scale = awq_search_scale(
                         linear.weight, activations.pop(name), options.int4_group_size
@@ -267,7 +268,9 @@ class Qwen3Model(nn.Module):
     def bytes_per_decode_token(self) -> int:
         """Estimate weight bytes read for a single decoded token."""
         layer_bytes = sum(
-            p.numel() * p.element_size() for layer in self.layers for p in layer.parameters()
+            tensor.numel() * tensor.element_size()
+            for layer in self.layers
+            for tensor in chain(layer.parameters(), layer.buffers())
         )
         for _, linear in self.linears():
             if isinstance(linear.weight, PackedInt4):
