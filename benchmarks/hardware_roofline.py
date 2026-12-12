@@ -1,0 +1,154 @@
+"""Measure GPU bandwidth, matmul throughput, and attention backend support."""
+
+import json
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+import triton
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.profiler import ProfilerActivity, profile
+
+from nano_infer.config import ModelConfig
+from nano_infer.hub import resolve_model_dir
+from nano_infer.runtime import Hardware, gpu_lock
+
+
+def weight_bytes(config: ModelConfig) -> tuple[int, int]:
+    """Calculate BF16 and group-128 INT4 decode weight traffic from model dimensions."""
+    h = config.hidden_size
+    q = config.num_query_heads * config.head_dim
+    kv = config.num_kv_heads * config.head_dim
+    linear = config.num_layers * (h * (q + 2 * kv) + q * h + 3 * h * config.intermediate_size)
+    if not config.tie_word_embeddings:
+        linear += config.vocab_size * h
+    # Layer norms and query/key norms remain BF16 alongside the embedding.
+    other = config.vocab_size * h + config.num_layers * (2 * h + 2 * config.head_dim) + h
+    if linear % 128:
+        raise ValueError("linear weight count must be divisible by INT4 group size 128")
+    return 2 * (linear + other), linear // 2 + (linear // 128) * 4 + other * 2
+
+
+def _elapsed_ms(fn: Callable[[], object], iterations: int = 200) -> float:
+    for _ in range(20):
+        fn()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iterations):
+        fn()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) / iterations
+
+
+def _attention_inputs(
+    query_length: int, context_length: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    q = torch.randn((1, 16, query_length, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 8, context_length, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    return q, k, v
+
+
+def _sdpa_probe() -> tuple[list[str], str]:
+    shapes = [_attention_inputs(128, 128), _attention_inputs(1, 4096)]
+    backends = [
+        SDPBackend.FLASH_ATTENTION,
+        SDPBackend.EFFICIENT_ATTENTION,
+        SDPBackend.MATH,
+        SDPBackend.CUDNN_ATTENTION,
+    ]
+    supported: list[str] = []
+    for backend in backends:
+        try:
+            with sdpa_kernel(backend):
+                for q, k, v in shapes:
+                    F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+                torch.cuda.synchronize()
+        except RuntimeError:
+            continue
+        supported.append(str(backend).split(".")[-1])
+    q, k, v = shapes[0]
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+        torch.cuda.synchronize()
+    events = prof.events()
+    if events is None:
+        raise RuntimeError("Profiler did not capture SDPA events")
+    kernels = [event.name for event in events if event.device_type.name == "CUDA"]
+    if not kernels:
+        raise RuntimeError("Profiler did not capture the default SDPA CUDA kernel")
+    return supported, kernels[0]
+
+
+def _copy_bandwidth() -> float:
+    size = 256 * 1024 * 1024
+    src = torch.empty(size, dtype=torch.uint8, device="cuda")
+    dst = torch.empty_like(src)
+    copy_ms = _elapsed_ms(lambda: dst.copy_(src))
+    return (2 * size) / (copy_ms / 1000) / 1e9
+
+
+def _matmul_throughput() -> tuple[float, float | None, bool]:
+    n = 4096
+    a = torch.randn((n, n), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((n, n), device="cuda", dtype=torch.bfloat16)
+    bf16_ms = _elapsed_ms(lambda: torch.mm(a, b))
+    bf16_tflops = 2 * n**3 / (bf16_ms / 1000) / 1e12
+    fp8_tflops = None
+    scaled_mm_supported = False
+    a8 = a.to(torch.float8_e4m3fn)
+    b8 = b.t().contiguous().t().to(torch.float8_e4m3fn)
+    scale = torch.ones((), device="cuda", dtype=torch.float32)
+    try:
+        fp8_ms = _elapsed_ms(
+            lambda: torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
+                a8, b8, scale_a=scale, scale_b=scale, out_dtype=torch.bfloat16
+            )
+        )
+        fp8_tflops = 2 * n**3 / (fp8_ms / 1000) / 1e12
+        scaled_mm_supported = True
+    except RuntimeError:
+        pass
+    return bf16_tflops, fp8_tflops, scaled_mm_supported
+
+
+def measure_hardware(config: ModelConfig) -> Hardware:
+    """Measure the current GPU; the caller must hold the GPU lock."""
+    bandwidth = _copy_bandwidth()
+    bf16_tflops, fp8_tflops, scaled_mm_supported = _matmul_throughput()
+    backends, kernel = _sdpa_probe()
+    bf16_bytes, int4_bytes = weight_bytes(config)
+    return Hardware(
+        gpu_name=torch.cuda.get_device_name(),
+        copy_bandwidth_gbs=bandwidth,
+        bf16_tflops=bf16_tflops,
+        fp8_tflops=fp8_tflops,
+        scaled_mm_supported=scaled_mm_supported,
+        sdpa_backends=backends,
+        sdpa_default_kernel=kernel,
+        triton_version=triton.__version__,
+        bf16_weight_bytes=bf16_bytes,
+        int4_weight_bytes=int4_bytes,
+        roofline_bf16_tok_s=bandwidth * 1e9 / bf16_bytes,
+        roofline_int4_tok_s=bandwidth * 1e9 / int4_bytes,
+    )
+
+
+def main() -> None:
+    """Write the measured roofline to the project's results directory."""
+    config = ModelConfig.from_pretrained(resolve_model_dir("Qwen/Qwen3-1.7B"))
+    with gpu_lock():
+        hardware = measure_hardware(config)
+    results = Path(__file__).resolve().parents[1] / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    (results / "hardware.json").write_text(
+        json.dumps(asdict(hardware), indent=2) + "\n", encoding="utf-8"
+    )
+
+
+if __name__ == "__main__":
+    main()
