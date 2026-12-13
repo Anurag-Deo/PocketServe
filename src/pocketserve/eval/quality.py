@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 from torch import Tensor
 
-from nano_infer.eval.correctness import GateReport
+from pocketserve.eval.correctness import GateReport
 
 
 def perplexity(model_fn: Callable[[Tensor], Tensor], tokens: Tensor, window: int = 2048) -> float:

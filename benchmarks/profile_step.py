@@ -9,11 +9,11 @@ from typing import Any
 
 from torch.profiler import ProfilerActivity, profile
 
-from nano_infer.config import EngineConfig
-from nano_infer.runtime import gpu_lock
-from nano_infer.serving.engine import LLMEngine
-from nano_infer.serving.sampling import SamplingParams
-from nano_infer.serving.speculative import SpeculativeDecoder
+from pocketserve.config import EngineConfig
+from pocketserve.runtime import gpu_lock
+from pocketserve.serving.engine import LLMEngine
+from pocketserve.serving.sampling import SamplingParams
+from pocketserve.serving.speculative import SpeculativeDecoder
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

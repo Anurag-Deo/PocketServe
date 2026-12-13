@@ -4,10 +4,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from nano_infer.config import QuantMode
-from nano_infer.kernels.w4a16_gemv_triton import int4_matmul
-from nano_infer.quant.fp8_linear import FP8Linear
-from nano_infer.quant.pack_int4 import PackedInt4, pack_int4, unpack_int4
+from pocketserve.config import QuantMode
+from pocketserve.kernels.w4a16_gemv_triton import int4_matmul
+from pocketserve.quant.fp8_linear import FP8Linear
+from pocketserve.quant.pack_int4 import PackedInt4, pack_int4, unpack_int4
 
 
 class Linear(nn.Module):

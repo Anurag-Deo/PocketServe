@@ -11,9 +11,9 @@ import triton
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.profiler import ProfilerActivity, profile
 
-from nano_infer.config import ModelConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.runtime import Hardware, gpu_lock
+from pocketserve.config import ModelConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.runtime import Hardware, gpu_lock
 
 
 def weight_bytes(config: ModelConfig) -> tuple[int, int]:

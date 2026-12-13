@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from nano_infer.serving.sampling import SamplingParams, probabilities, sample
+from pocketserve.serving.sampling import SamplingParams, probabilities, sample
 
 pytestmark = pytest.mark.gpu
 

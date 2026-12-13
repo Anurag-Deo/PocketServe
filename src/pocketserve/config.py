@@ -138,7 +138,7 @@ class EngineConfig:
     @classmethod
     def for_stage(cls, stage_id: str) -> "EngineConfig":
         """Load the named stage from the packaged ablation tables."""
-        stages = _load_stage_configs(files("nano_infer").joinpath("configs"))
+        stages = _load_stage_configs(files("pocketserve").joinpath("configs"))
         try:
             return stages[stage_id]
         except KeyError:

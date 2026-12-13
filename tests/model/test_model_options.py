@@ -8,17 +8,17 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import ModelConfig
-from nano_infer.eval.correctness import load_oracle
-from nano_infer.eval.quality import check_lossy, kl_divergence, perplexity
-from nano_infer.hub import resolve_model_dir
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import NoKVCache, StaticKVCache
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.model.qwen3 import ModelOptions, Qwen3Model
-from nano_infer.quant.calibrate import collect_linear_activations
-from nano_infer.runtime import gpu_lock
-from nano_infer.weights import load_weights
+from pocketserve.config import ModelConfig
+from pocketserve.eval.correctness import load_oracle
+from pocketserve.eval.quality import check_lossy, kl_divergence, perplexity
+from pocketserve.hub import resolve_model_dir
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import NoKVCache, StaticKVCache
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.model.qwen3 import ModelOptions, Qwen3Model
+from pocketserve.quant.calibrate import collect_linear_activations
+from pocketserve.runtime import gpu_lock
+from pocketserve.weights import load_weights
 
 pytestmark = pytest.mark.gpu
 
@@ -331,7 +331,7 @@ def test_int4_naive_equals_int4_triton_logits(
     expected = _forward(model, prompts)
     for layer in model.layers:
         for module in layer.modules():
-            from nano_infer.model.layers import Linear
+            from pocketserve.model.layers import Linear
 
             if isinstance(module, Linear):
                 module.quant = "int4_triton"

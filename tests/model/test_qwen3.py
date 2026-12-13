@@ -7,12 +7,12 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import ModelConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import NoKVCache, StaticKVCache
-from nano_infer.model.qwen3 import ModelOptions, Qwen3Model
-from nano_infer.weights import load_weights
+from pocketserve.config import ModelConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import NoKVCache, StaticKVCache
+from pocketserve.model.qwen3 import ModelOptions, Qwen3Model
+from pocketserve.weights import load_weights
 
 pytestmark = pytest.mark.gpu
 
@@ -43,7 +43,7 @@ def rollout(
     """Decode prompts, optionally following a reference continuation, and retain logits."""
     from typing import cast
 
-    from nano_infer.config import AttnBackend
+    from pocketserve.config import AttnBackend
 
     model.options = ModelOptions(attn_backend=cast(AttnBackend, backend))
     all_tokens, all_logits = [], []
@@ -261,7 +261,7 @@ def test_packed_logit_selection_and_cache_row_routing(small_model: Qwen3Model) -
 
 def test_greedy_tokens_match_oracle(model: Qwen3Model) -> None:
     """The SDPA cached model passes the full oracle lossless gate."""
-    from nano_infer.eval.correctness import check_lossless, load_oracle
+    from pocketserve.eval.correctness import check_lossless, load_oracle
 
     oracle = load_oracle(Path("results"))
     tokens, logits = rollout(model, oracle.prompts, 64, cached=True, backend="sdpa")
@@ -271,7 +271,7 @@ def test_greedy_tokens_match_oracle(model: Qwen3Model) -> None:
 
 def test_cache_less_decoding_matches_static_cache(model: Qwen3Model) -> None:
     """Recomputing prefixes and static caching generate identical tokens."""
-    from nano_infer.eval.correctness import load_oracle
+    from pocketserve.eval.correctness import load_oracle
 
     prompts = load_oracle(Path("results")).prompts[:2]
     cached, _ = rollout(model, prompts, 32, cached=True, backend="sdpa")
@@ -281,7 +281,7 @@ def test_cache_less_decoding_matches_static_cache(model: Qwen3Model) -> None:
 
 def test_eager_and_sdpa_agree_except_near_ties(model: Qwen3Model) -> None:
     """Backend disagreements on the same prefixes are bounded by logit differences."""
-    from nano_infer.eval.correctness import load_oracle
+    from pocketserve.eval.correctness import load_oracle
 
     prompts = load_oracle(Path("results")).prompts[:3]
     sdpa, sdpa_logits = rollout(model, prompts, 32, cached=True, backend="sdpa")

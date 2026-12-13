@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 import torch
 
-import nano_infer.eval.correctness as correctness
-import nano_infer.eval.quality as quality
-from nano_infer.eval.correctness import Oracle, check_lossless
+import pocketserve.eval.correctness as correctness
+import pocketserve.eval.quality as quality
+from pocketserve.eval.correctness import Oracle, check_lossless
 
 
 def _oracle(margin: float = 5.0) -> Oracle:

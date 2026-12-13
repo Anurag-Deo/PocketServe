@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from nano_infer.kernels.w4a16_gemv_triton import int4_matmul
-from nano_infer.quant.pack_int4 import PackedInt4, awq_search_scale, pack_int4, unpack_int4
+from pocketserve.kernels.w4a16_gemv_triton import int4_matmul
+from pocketserve.quant.pack_int4 import PackedInt4, awq_search_scale, pack_int4, unpack_int4
 
 pytestmark = pytest.mark.gpu
 

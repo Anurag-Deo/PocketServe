@@ -4,7 +4,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from nano_infer.runtime import gpu_lock
+from pocketserve.runtime import gpu_lock
 
 
 @pytest.fixture(autouse=True, scope="session")

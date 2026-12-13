@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from nano_infer.kernels.paged_attn_triton import _attention_reference
+from pocketserve.kernels.paged_attn_triton import _attention_reference
 
 
 @triton.jit

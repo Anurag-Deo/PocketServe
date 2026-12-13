@@ -4,9 +4,9 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import ModelConfig
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import NoKVCache, StaticKVCache
+from pocketserve.config import ModelConfig
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import NoKVCache, StaticKVCache
 
 pytestmark = pytest.mark.gpu
 

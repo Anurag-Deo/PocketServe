@@ -1,4 +1,4 @@
-# nano-infer
+# PocketServe
 
 A small LLM inference engine for **Qwen3-1.7B**, written in Python, PyTorch and Triton, built to answer one question with measurements: **where does the time go when you serve an LLM on one consumer GPU?**
 
@@ -36,7 +36,7 @@ On a separate 512-request burst, PocketServe reached **9,090 output tok/s** at c
 ## Layout
 
 ```
-src/nano_infer/
+src/pocketserve/
   config.py, configs/       EngineConfig and the stage tables (packaged as resources)
   hub.py                    model download, tokenizer, end-of-sequence tokens
   weights.py                safetensors loading with optional projection fusion
@@ -74,7 +74,7 @@ uv sync --all-groups          # engine, tests, and the Hugging Face oracle build
 The golden oracle (`results/oracle/oracle.pt`) is versioned. Checkpoint tests download the Qwen3 weights on first use. To rebuild the oracle:
 
 ```bash
-uv run --group oracle python -m nano_infer.eval.correctness --build-oracle
+uv run --group oracle python -m pocketserve.eval.correctness --build-oracle
 ```
 
 Measure everything:

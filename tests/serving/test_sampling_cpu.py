@@ -2,7 +2,7 @@
 
 import torch
 
-from nano_infer.serving.sampling import SamplingParams, sample, sample_many
+from pocketserve.serving.sampling import SamplingParams, sample, sample_many
 
 
 def test_sample_many_preserves_mixed_greedy_and_stochastic_results() -> None:

@@ -12,11 +12,11 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.runtime import gpu_lock
-from nano_infer.serving.engine import LLMEngine, RunResult
-from nano_infer.serving.sampling import SamplingParams
+from pocketserve.config import EngineConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.runtime import gpu_lock
+from pocketserve.serving.engine import LLMEngine, RunResult
+from pocketserve.serving.sampling import SamplingParams
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

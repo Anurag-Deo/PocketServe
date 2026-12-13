@@ -7,8 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from nano_infer.config import AttnBackend, ModelConfig
-from nano_infer.model.attention import AttentionPlan, causal_attention
+from pocketserve.config import AttnBackend, ModelConfig
+from pocketserve.model.attention import AttentionPlan, causal_attention
 
 
 class KVCache(Protocol):

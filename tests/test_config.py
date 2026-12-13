@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from nano_infer.config import EngineConfig, KvDtype, KVMode, ModelConfig
-from nano_infer.hub import resolve_model_dir
+from pocketserve.config import EngineConfig, KvDtype, KVMode, ModelConfig
+from pocketserve.hub import resolve_model_dir
 
 
 def test_model_id_from_hub_snapshot(tmp_path: Path) -> None:
@@ -159,7 +159,7 @@ def test_stage_resources_do_not_depend_on_module_location(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Installed stage tables remain available outside the checkout."""
-    import nano_infer.config as config_module
+    import pocketserve.config as config_module
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_module, "__file__", str(tmp_path / "installed" / "config.py"))

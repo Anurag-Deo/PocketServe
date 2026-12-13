@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from nano_infer.quant.pack_int4 import PackedInt4, awq_search_scale, pack_int4, unpack_int4
+from pocketserve.quant.pack_int4 import PackedInt4, awq_search_scale, pack_int4, unpack_int4
 
 
 def test_round_trip_is_within_half_step() -> None:

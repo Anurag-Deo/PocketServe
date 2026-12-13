@@ -1,7 +1,7 @@
 """Package-level checks."""
 
-import nano_infer
+import pocketserve
 
 
 def test_version_is_defined() -> None:
-    assert nano_infer.__version__ == "0.1.0"
+    assert pocketserve.__version__ == "0.1.0"

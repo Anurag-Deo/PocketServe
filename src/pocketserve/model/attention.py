@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from nano_infer.config import AttnBackend
+from pocketserve.config import AttnBackend
 
 
 @dataclass(frozen=True)

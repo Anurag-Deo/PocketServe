@@ -10,10 +10,10 @@ pytestmark = pytest.mark.gpu
 
 def test_paged_cache_equals_static_cache() -> None:
     """A two-pass ragged batch matches static causal attention."""
-    from nano_infer.config import ModelConfig
-    from nano_infer.model.attention import AttentionPlan
-    from nano_infer.model.kv_cache import StaticKVCache
-    from nano_infer.model.paged_cache import PagedKVCache
+    from pocketserve.config import ModelConfig
+    from pocketserve.model.attention import AttentionPlan
+    from pocketserve.model.kv_cache import StaticKVCache
+    from pocketserve.model.paged_cache import PagedKVCache
 
     torch.manual_seed(17)
     config = ModelConfig("test", 128, 1, 4, 2, 32, 128, 128, 1e-6, 10000.0, False)
@@ -49,9 +49,9 @@ def test_paged_cache_equals_static_cache() -> None:
 @pytest.mark.parametrize("backend", ["triton", "paged_flash"])
 def test_decode_attention_captures_in_cuda_graph(backend: str) -> None:
     """Decode metadata keeps graph capture free of host synchronizations."""
-    from nano_infer.config import ModelConfig
-    from nano_infer.model.attention import AttentionPlan
-    from nano_infer.model.paged_cache import PagedKVCache
+    from pocketserve.config import ModelConfig
+    from pocketserve.model.attention import AttentionPlan
+    from pocketserve.model.paged_cache import PagedKVCache
 
     config = ModelConfig("test", 128, 1, 4, 2, 32, 128, 128, 1e-6, 10000.0, False)
     device = torch.device("cuda")
@@ -81,9 +81,9 @@ def test_decode_attention_captures_in_cuda_graph(backend: str) -> None:
 
 def test_paged_flash_prefill_mixed_rows_and_offsets() -> None:
     """Mixed query lengths and prefixes match Triton across plans and layers."""
-    from nano_infer.config import ModelConfig
-    from nano_infer.model.attention import AttentionPlan
-    from nano_infer.model.paged_cache import PagedKVCache
+    from pocketserve.config import ModelConfig
+    from pocketserve.model.attention import AttentionPlan
+    from pocketserve.model.paged_cache import PagedKVCache
 
     torch.manual_seed(29)
     config = ModelConfig("test", 512, 2, 4, 2, 128, 512, 128, 1e-6, 10000.0, False)
@@ -125,9 +125,9 @@ def test_paged_flash_prefill_mixed_rows_and_offsets() -> None:
 
 def test_attention_decides_mode_once_per_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated layers and interleaved plans reuse each pass's mode decision."""
-    from nano_infer.config import ModelConfig
-    from nano_infer.model.attention import AttentionPlan
-    from nano_infer.model.paged_cache import PagedKVCache
+    from pocketserve.config import ModelConfig
+    from pocketserve.model.attention import AttentionPlan
+    from pocketserve.model.paged_cache import PagedKVCache
 
     config = ModelConfig("test", 16, 2, 1, 1, 16, 16, 16, 1e-6, 10000.0, False)
     device = torch.device("cuda")

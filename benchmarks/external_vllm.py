@@ -24,8 +24,8 @@ class _Request(TypedDict):
 
 @contextmanager
 def _gpu_lock() -> Iterator[None]:
-    # The vLLM environment is separate from nano-infer, but uses the same lock.
-    path = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
+    # The vLLM environment is separate from PocketServe, but uses the same lock.
+    path = Path.home() / ".cache" / "pocketserve" / "gpu.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as handle:
         flock(handle, LOCK_EX)

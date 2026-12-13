@@ -8,15 +8,15 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.model.kv_cache import StaticKVCache
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.serving.block_manager import BlockManager
-from nano_infer.serving.cuda_graph import DecodeGraphRunner
-from nano_infer.serving.engine import LLMEngine
-from nano_infer.serving.request import Request
-from nano_infer.serving.sampling import SamplingParams
-from nano_infer.serving.scheduler import Scheduler
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.model.kv_cache import StaticKVCache
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.serving.block_manager import BlockManager
+from pocketserve.serving.cuda_graph import DecodeGraphRunner
+from pocketserve.serving.engine import LLMEngine
+from pocketserve.serving.request import Request
+from pocketserve.serving.sampling import SamplingParams
+from pocketserve.serving.scheduler import Scheduler
 
 
 def _setup() -> tuple[LLMEngine, Scheduler]:
@@ -193,9 +193,9 @@ def small_engine(monkeypatch: pytest.MonkeyPatch) -> LLMEngine:
             128, device=device, dtype=torch.bfloat16
         ),
     }
-    monkeypatch.setattr("nano_infer.serving.engine.resolve_model_dir", lambda _: None)
-    monkeypatch.setattr("nano_infer.serving.engine.ModelConfig.from_pretrained", lambda _: config)
-    monkeypatch.setattr("nano_infer.serving.engine.load_weights", lambda *args, **kwargs: weights)
+    monkeypatch.setattr("pocketserve.serving.engine.resolve_model_dir", lambda _: None)
+    monkeypatch.setattr("pocketserve.serving.engine.ModelConfig.from_pretrained", lambda _: config)
+    monkeypatch.setattr("pocketserve.serving.engine.load_weights", lambda *args, **kwargs: weights)
     flags = EngineConfig(
         kv_cache="paged",
         attn_backend="triton",
@@ -211,8 +211,8 @@ def small_engine(monkeypatch: pytest.MonkeyPatch) -> LLMEngine:
 def test_chunk_buffers_are_prepared_after_host_timing(
     small_engine: LLMEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nano_infer.runtime import StepTimer
-    from nano_infer.serving.engine import _Step
+    from pocketserve.runtime import StepTimer
+    from pocketserve.serving.engine import _Step
 
     engine = small_engine
     engine.config = replace(engine.config, chunked_prefill=True, max_num_batched_tokens=128)

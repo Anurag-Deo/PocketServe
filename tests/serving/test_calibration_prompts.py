@@ -3,8 +3,8 @@
 import json
 from pathlib import Path
 
-from nano_infer.hub import load_tokenizer, resolve_model_dir
-from nano_infer.serving.engine import default_calibration_prompts
+from pocketserve.hub import load_tokenizer, resolve_model_dir
+from pocketserve.serving.engine import default_calibration_prompts
 
 
 def test_calibration_prompts_are_valid_and_disjoint_from_gate() -> None:

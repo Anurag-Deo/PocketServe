@@ -2,8 +2,8 @@
 
 import pytest
 
-import nano_infer.serving.block_manager as block_manager
-from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
+import pocketserve.serving.block_manager as block_manager
+from pocketserve.serving.block_manager import BlockManager, OutOfBlocksError
 
 
 def test_live_tokens_count_computed_physical_slots_only() -> None:

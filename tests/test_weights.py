@@ -9,9 +9,9 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor
 
-from nano_infer.config import ModelConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.weights import load_weights
+from pocketserve.config import ModelConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.weights import load_weights
 
 
 def test_load_synthetic_checkpoint_with_tied_output(tmp_path: Path) -> None:

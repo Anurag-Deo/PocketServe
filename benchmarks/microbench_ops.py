@@ -13,10 +13,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from nano_infer.kernels.qknorm_rope_triton import qknorm_rope_fused
-from nano_infer.kernels.rmsnorm_triton import fused_add_rmsnorm
-from nano_infer.kernels.swiglu_triton import swiglu_fused
-from nano_infer.runtime import gpu_lock
+from pocketserve.kernels.qknorm_rope_triton import qknorm_rope_fused
+from pocketserve.kernels.rmsnorm_triton import fused_add_rmsnorm
+from pocketserve.kernels.swiglu_triton import swiglu_fused
+from pocketserve.runtime import gpu_lock
 
 
 def _rmsnorm(x: Tensor, residual: Tensor, weight: Tensor, eps: float) -> tuple[Tensor, Tensor]:

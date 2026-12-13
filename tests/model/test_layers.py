@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nano_infer.model.layers import qk_norm_rope, rms_norm, swiglu
+from pocketserve.model.layers import qk_norm_rope, rms_norm, swiglu
 
 pytestmark = pytest.mark.gpu
 

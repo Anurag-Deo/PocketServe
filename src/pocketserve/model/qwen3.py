@@ -9,14 +9,14 @@ from typing import Literal, cast
 import torch
 from torch import Tensor, nn
 
-from nano_infer.config import AttnBackend, EngineConfig, Fusion, ModelConfig, QuantMode
-from nano_infer.kernels.qknorm_rope_triton import qknorm_rope_fused
-from nano_infer.kernels.rmsnorm_triton import fused_add_rmsnorm
-from nano_infer.kernels.swiglu_triton import swiglu_fused
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache
-from nano_infer.model.layers import Linear, qk_norm_rope, rms_norm, swiglu
-from nano_infer.quant.pack_int4 import PackedInt4, awq_search_scale
+from pocketserve.config import AttnBackend, EngineConfig, Fusion, ModelConfig, QuantMode
+from pocketserve.kernels.qknorm_rope_triton import qknorm_rope_fused
+from pocketserve.kernels.rmsnorm_triton import fused_add_rmsnorm
+from pocketserve.kernels.swiglu_triton import swiglu_fused
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import KVCache
+from pocketserve.model.layers import Linear, qk_norm_rope, rms_norm, swiglu
+from pocketserve.quant.pack_int4 import PackedInt4, awq_search_scale
 
 
 @dataclass(frozen=True)
@@ -211,7 +211,7 @@ class Qwen3Model(nn.Module):
                     not p for p in options.calibration_prompts
                 ):
                     raise ValueError("int4_method=awq requires nonempty calibration_prompts")
-                from nano_infer.quant.calibrate import collect_linear_activations
+                from pocketserve.quant.calibrate import collect_linear_activations
 
                 original_options = self.options
                 self.options = replace(options, quant="bf16", attn_backend="sdpa", compile="none")

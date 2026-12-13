@@ -12,19 +12,19 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache, NoKVCache, StaticKVCache
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.model.qwen3 import ModelOptions, Qwen3Model
-from nano_infer.runtime import StepTimer
-from nano_infer.serving.block_manager import BlockManager
-from nano_infer.serving.cuda_graph import DecodeGraphRunner
-from nano_infer.serving.request import Request
-from nano_infer.serving.sampling import SamplingParams, sample_many
-from nano_infer.serving.scheduler import Scheduler
-from nano_infer.weights import load_weights
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import KVCache, NoKVCache, StaticKVCache
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.model.qwen3 import ModelOptions, Qwen3Model
+from pocketserve.runtime import StepTimer
+from pocketserve.serving.block_manager import BlockManager
+from pocketserve.serving.cuda_graph import DecodeGraphRunner
+from pocketserve.serving.request import Request
+from pocketserve.serving.sampling import SamplingParams, sample_many
+from pocketserve.serving.scheduler import Scheduler
+from pocketserve.weights import load_weights
 
 _DEFAULT_SAMPLING = SamplingParams()
 
@@ -50,7 +50,9 @@ def _validate_model(model: Qwen3Model, config: EngineConfig, model_id: str) -> N
 def default_calibration_prompts() -> tuple[Sequence[int], ...]:
     """Load three calibration prompts disjoint from the eight gate prompts."""
     text = (
-        files("nano_infer.configs").joinpath("calibration_prompts.json").read_text(encoding="utf-8")
+        files("pocketserve.configs")
+        .joinpath("calibration_prompts.json")
+        .read_text(encoding="utf-8")
     )
     return tuple(json.loads(text))
 

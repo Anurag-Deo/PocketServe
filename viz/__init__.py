@@ -1,1 +1,1 @@
-"""Generated tables and figures for nano-infer measurements."""
+"""Generated tables and figures for PocketServe measurements."""

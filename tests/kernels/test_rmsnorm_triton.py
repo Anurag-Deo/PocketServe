@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.kernels.rmsnorm_triton import fused_add_rmsnorm
+from pocketserve.kernels.rmsnorm_triton import fused_add_rmsnorm
 
 pytestmark = pytest.mark.gpu
 

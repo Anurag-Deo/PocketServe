@@ -10,22 +10,22 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.hub import resolve_model_dir
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.model.qwen3 import ModelOptions, Qwen3Model
-from nano_infer.runtime import StepTimer
-from nano_infer.serving.block_manager import BlockManager
-from nano_infer.serving.cuda_graph import DecodeGraphRunner
-from nano_infer.serving.engine import (
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.hub import resolve_model_dir
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.model.qwen3 import ModelOptions, Qwen3Model
+from pocketserve.runtime import StepTimer
+from pocketserve.serving.block_manager import BlockManager
+from pocketserve.serving.cuda_graph import DecodeGraphRunner
+from pocketserve.serving.engine import (
     Generation,
     KvStats,
     _validate_model,
     default_calibration_prompts,
 )
-from nano_infer.serving.sampling import SamplingParams, probabilities, sample
-from nano_infer.weights import load_weights
+from pocketserve.serving.sampling import SamplingParams, probabilities, sample
+from pocketserve.weights import load_weights
 
 _DEFAULT_SAMPLING = SamplingParams()
 

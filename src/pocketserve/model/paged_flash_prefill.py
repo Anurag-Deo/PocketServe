@@ -7,7 +7,7 @@ from typing import cast
 import torch
 from torch import Tensor
 
-from nano_infer.model.attention import AttentionPlan
+from pocketserve.model.attention import AttentionPlan
 
 
 @dataclass(frozen=True)

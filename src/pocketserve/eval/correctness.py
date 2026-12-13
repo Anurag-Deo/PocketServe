@@ -11,8 +11,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from nano_infer.hub import load_tokenizer, resolve_model_dir
-from nano_infer.runtime import gpu_lock
+from pocketserve.hub import load_tokenizer, resolve_model_dir
+from pocketserve.runtime import gpu_lock
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def build_oracle(model_id: str, results_dir: Path) -> Oracle:
     from datasets import load_dataset
     from transformers import AutoModelForCausalLM
 
-    from nano_infer.eval.quality import perplexity
+    from pocketserve.eval.quality import perplexity
 
     model_dir = resolve_model_dir(model_id)
     tokenizer = load_tokenizer(model_dir)

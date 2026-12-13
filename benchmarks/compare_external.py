@@ -9,8 +9,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Literal
 
-from nano_infer.hub import load_tokenizer, resolve_model_dir
-from nano_infer.runtime import ResultLine, new_run_id, write_result
+from pocketserve.hub import load_tokenizer, resolve_model_dir
+from pocketserve.runtime import ResultLine, new_run_id, write_result
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

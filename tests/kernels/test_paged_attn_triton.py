@@ -24,7 +24,7 @@ def _reference(q: Tensor, k: Tensor, v: Tensor, table: Tensor, length: int) -> T
 
 def test_decode_matches_reference() -> None:
     """Decode handles mixed lengths, shared blocks, GQA, and multiple splits."""
-    from nano_infer.kernels.paged_attn_triton import (
+    from pocketserve.kernels.paged_attn_triton import (
         paged_decode_attention,
         paged_decode_attention_reference,
     )
@@ -50,8 +50,8 @@ def test_decode_matches_reference() -> None:
 
 def test_attention_strided_lengths() -> None:
     """All length and offset vectors may be noncontiguous views."""
-    from nano_infer.kernels.paged_attn_triton import paged_decode_attention
-    from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+    from pocketserve.kernels.paged_attn_triton import paged_decode_attention
+    from pocketserve.kernels.paged_prefill_attn_triton import paged_prefill_attention
 
     torch.manual_seed(93)
     keys = torch.randn((3, 16, 1, 16), device="cuda")
@@ -73,8 +73,8 @@ def test_attention_strided_lengths() -> None:
 
 def test_attention_strided_block_tables() -> None:
     """Decode and ragged prefill honor both strides of a block-table view."""
-    from nano_infer.kernels.paged_attn_triton import paged_decode_attention
-    from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+    from pocketserve.kernels.paged_attn_triton import paged_decode_attention
+    from pocketserve.kernels.paged_prefill_attn_triton import paged_prefill_attention
 
     torch.manual_seed(91)
     keys = torch.randn((4, 16, 1, 16), device="cuda")
@@ -94,8 +94,8 @@ def test_attention_strided_block_tables() -> None:
 
 def test_attention_strided_block_columns() -> None:
     """Both kernels use the column stride for positions in later blocks."""
-    from nano_infer.kernels.paged_attn_triton import paged_decode_attention
-    from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+    from pocketserve.kernels.paged_attn_triton import paged_decode_attention
+    from pocketserve.kernels.paged_prefill_attn_triton import paged_prefill_attention
 
     torch.manual_seed(92)
     keys = torch.randn((6, 16, 1, 16), device="cuda")
@@ -118,7 +118,7 @@ def test_attention_strided_block_columns() -> None:
 
 def test_prefill_launches_one_program_per_query_head(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ragged batches do not launch idle sequence-by-query programs."""
-    import nano_infer.kernels.paged_prefill_attn_triton as prefill
+    import pocketserve.kernels.paged_prefill_attn_triton as prefill
 
     original = prefill._prefill_kernel
     grids: list[tuple[int, ...]] = []
@@ -145,7 +145,7 @@ def test_prefill_launches_one_program_per_query_head(monkeypatch: pytest.MonkeyP
 
 def test_decode_with_zero_length_sequence_returns_zeros() -> None:
     """A padded table entry is never dereferenced for an empty sequence."""
-    from nano_infer.kernels.paged_attn_triton import paged_decode_attention
+    from pocketserve.kernels.paged_attn_triton import paged_decode_attention
 
     q = torch.randn((2, 4, 32), device="cuda")
     k = torch.randn((1, 16, 2, 32), device="cuda")
@@ -158,8 +158,8 @@ def test_decode_with_zero_length_sequence_returns_zeros() -> None:
 
 def test_prefill_chunk_matches_full_attention() -> None:
     """An earlier chunk and the current chunk match full causal attention."""
-    from nano_infer.kernels.kv_cache_triton import store_paged
-    from nano_infer.kernels.paged_prefill_attn_triton import (
+    from pocketserve.kernels.kv_cache_triton import store_paged
+    from pocketserve.kernels.paged_prefill_attn_triton import (
         paged_prefill_attention,
         paged_prefill_attention_reference,
     )
@@ -190,7 +190,7 @@ def test_prefill_chunk_matches_full_attention() -> None:
 
 def test_prefill_chunk_is_causal_inside_the_chunk() -> None:
     """Queries cannot observe later tokens, including at block boundaries."""
-    from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
+    from pocketserve.kernels.paged_prefill_attn_triton import paged_prefill_attention
 
     torch.manual_seed(13)
     q = torch.randn((19, 4, 32), device="cuda")

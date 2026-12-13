@@ -17,16 +17,16 @@ import triton
 import yaml
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.eval.correctness import GateReport, Oracle, check_lossless, load_oracle
-from nano_infer.eval.quality import check_lossy, kl_divergence
-from nano_infer.hub import load_tokenizer, resolve_model_dir
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import StaticKVCache
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.model.qwen3 import Qwen3Model
-from nano_infer.quant.pack_int4 import PackedInt4
-from nano_infer.runtime import (
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.eval.correctness import GateReport, Oracle, check_lossless, load_oracle
+from pocketserve.eval.quality import check_lossy, kl_divergence
+from pocketserve.hub import load_tokenizer, resolve_model_dir
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import StaticKVCache
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.model.qwen3 import Qwen3Model
+from pocketserve.quant.pack_int4 import PackedInt4
+from pocketserve.runtime import (
     ResultLine,
     gpu_lock,
     load_hardware,
@@ -34,10 +34,10 @@ from nano_infer.runtime import (
     sample_gpu,
     write_result,
 )
-from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
-from nano_infer.serving.engine import LLMEngine, RunResult
-from nano_infer.serving.sampling import SamplingParams
-from nano_infer.serving.speculative import SpecResult, SpeculativeDecoder
+from pocketserve.serving.block_manager import BlockManager, OutOfBlocksError
+from pocketserve.serving.engine import LLMEngine, RunResult
+from pocketserve.serving.sampling import SamplingParams
+from pocketserve.serving.speculative import SpecResult, SpeculativeDecoder
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

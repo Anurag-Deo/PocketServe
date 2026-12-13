@@ -11,12 +11,12 @@ import torch
 
 from benchmarks import profile_step, run_ablation
 from benchmarks.workloads import WorkloadRequest
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.eval.correctness import GateReport
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.quant.pack_int4 import PackedInt4
-from nano_infer.serving.block_manager import OutOfBlocksError
-from nano_infer.serving.engine import Generation, KvStats, RunResult
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.eval.correctness import GateReport
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.quant.pack_int4 import PackedInt4
+from pocketserve.serving.block_manager import OutOfBlocksError
+from pocketserve.serving.engine import Generation, KvStats, RunResult
 from viz.generate_blog_assets import _workload_matches
 
 

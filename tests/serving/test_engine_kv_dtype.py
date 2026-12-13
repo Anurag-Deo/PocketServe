@@ -8,10 +8,10 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.model.paged_cache import PagedKVCache
-from nano_infer.serving.engine import LLMEngine
-from nano_infer.serving.sampling import SamplingParams
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.model.paged_cache import PagedKVCache
+from pocketserve.serving.engine import LLMEngine
+from pocketserve.serving.sampling import SamplingParams
 
 pytestmark = pytest.mark.gpu
 
@@ -40,9 +40,9 @@ def make_engine(monkeypatch: pytest.MonkeyPatch) -> Callable[[EngineConfig], LLM
             128, device="cuda", dtype=torch.bfloat16
         ),
     }
-    monkeypatch.setattr("nano_infer.serving.engine.resolve_model_dir", lambda _: None)
-    monkeypatch.setattr("nano_infer.serving.engine.ModelConfig.from_pretrained", lambda _: config)
-    monkeypatch.setattr("nano_infer.serving.engine.load_weights", lambda *args, **kwargs: weights)
+    monkeypatch.setattr("pocketserve.serving.engine.resolve_model_dir", lambda _: None)
+    monkeypatch.setattr("pocketserve.serving.engine.ModelConfig.from_pretrained", lambda _: config)
+    monkeypatch.setattr("pocketserve.serving.engine.load_weights", lambda *args, **kwargs: weights)
 
     def build(flags: EngineConfig, *, num_blocks: int | None = 64) -> LLMEngine:
         return LLMEngine(flags, frozenset(), torch.device("cuda"), num_blocks=num_blocks)

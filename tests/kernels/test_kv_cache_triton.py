@@ -8,7 +8,7 @@ pytestmark = pytest.mark.gpu
 
 def test_store_writes_each_token_to_its_slot() -> None:
     """Writes use physical slots independently for each layer and KV kind."""
-    from nano_infer.kernels.kv_cache_triton import store_paged, store_paged_reference
+    from pocketserve.kernels.kv_cache_triton import store_paged, store_paged_reference
 
     torch.manual_seed(5)
     pool = torch.zeros((2, 2, 5, 16, 2, 32), device="cuda", dtype=torch.bfloat16)
@@ -26,7 +26,7 @@ def test_store_writes_each_token_to_its_slot() -> None:
 
 def test_store_ignores_padding_slots() -> None:
     """A padded slot never corrupts another pool location."""
-    from nano_infer.kernels.kv_cache_triton import store_paged
+    from pocketserve.kernels.kv_cache_triton import store_paged
 
     pool = torch.zeros((2, 2, 1, 16, 2, 32), device="cuda")
     k = torch.ones((2, 2, 32), device="cuda")
@@ -41,7 +41,7 @@ def test_store_ignores_padding_slots() -> None:
 
 def test_store_strided_slot_mapping_ignores_padding() -> None:
     """A noncontiguous slot mapping never writes a padding token to slot zero."""
-    from nano_infer.kernels.kv_cache_triton import store_paged
+    from pocketserve.kernels.kv_cache_triton import store_paged
 
     pool = torch.zeros((1, 2, 1, 16, 1, 8), device="cuda")
     keys = torch.ones((2, 1, 8), device="cuda")
@@ -56,7 +56,7 @@ def test_store_strided_slot_mapping_ignores_padding() -> None:
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_eight_bit_store_graph_capture_and_padding(dtype: torch.dtype) -> None:
     """Scaled stores remain graph-capturable and ignore padded slot scales."""
-    from nano_infer.kernels.kv_cache_triton import store_paged
+    from pocketserve.kernels.kv_cache_triton import store_paged
 
     pool = torch.zeros((1, 2, 1, 16, 2, 8), device="cuda", dtype=dtype)
     scales = torch.zeros((1, 2, 1, 16, 2), device="cuda", dtype=torch.float16)
@@ -76,7 +76,7 @@ def test_eight_bit_store_graph_capture_and_padding(dtype: torch.dtype) -> None:
 
 def test_int8_zero_head_does_not_contaminate_other_heads() -> None:
     """A zero head reconstructs as zero even when another head has a nonzero range."""
-    from nano_infer.kernels.kv_cache_triton import store_paged
+    from pocketserve.kernels.kv_cache_triton import store_paged
 
     pool = torch.zeros((1, 2, 1, 16, 2, 8), device="cuda", dtype=torch.int8)
     scales = torch.zeros((1, 2, 1, 16, 2), device="cuda", dtype=torch.float16)

@@ -1,8 +1,8 @@
-# nano-infer: design
+# PocketServe: design
 
 Status: approved by the owner on 2026-12-12, with the additions in section 12
 Date: 2026-12-12
-Owner's brief: the attached "nano-infer" ablation plan (Python + PyTorch + Triton LLM engine for `Qwen/Qwen3-1.7B` on an RTX 5070 Laptop GPU, written up as a Hugging Face blog post).
+Owner's brief: the attached PocketServe ablation plan (Python + PyTorch + Triton LLM engine for `Qwen/Qwen3-1.7B` on an RTX 5070 Laptop GPU, written up as a Hugging Face blog post).
 
 ## 1. Intent
 
@@ -77,7 +77,7 @@ The owner chose the runtime environment; the build order is the designer's call.
 ~/PocketServe
 ├── pyproject.toml                  # uv project: torch (CUDA), triton, safetensors, tokenizers, pynvml, matplotlib; dev: pytest, ruff
 ├── .gitattributes, .gitignore      # results/*.jsonl are committed; data/, caches and weights are not
-├── src/nano_infer/
+├── src/pocketserve/
 │   ├── config.py                   # ModelConfig, EngineConfig
 │   ├── configs/                    # The stage tables, shipped inside the package
 │   │   ├── ablations_track_a.yaml  # Stages A0 to A7, A12
@@ -99,7 +99,7 @@ The owner chose the runtime environment; the build order is the designer's call.
 │   ├── compare_external.py
 │   └── prompts/                    # the 8 fixed oracle prompts and the 3 speculative-decoding domain prompt sets
 ├── viz/generate_blog_assets.py
-├── tests/                          # one test file per module, mirrors src/nano_infer
+├── tests/                          # one test file per module, mirrors src/pocketserve
 ├── envs/vllm/                      # separate uv environment for official vLLM (not committed)
 ├── data/                           # ShareGPT and WikiText-2 downloads (not committed)
 ├── results/
@@ -248,7 +248,7 @@ One JSON object per run, appended to `results/track_a.jsonl` or `results/track_b
 
 ### 8.4 GPU lock
 
-Every command that uses the GPU (the benchmark, roofline, profiling, external comparison and oracle CLIs, and any test that asserts on timing) takes an exclusive lock on a file in the Linux home directory (`~/.cache/nano-infer/gpu.lock`), not on the Windows drive, where file locking is unreliable. Concurrent subagents therefore wait their turn instead of distorting each other's timings.
+Every command that uses the GPU (the benchmark, roofline, profiling, external comparison and oracle CLIs, and any test that asserts on timing) takes an exclusive lock on a file in the Linux home directory (`~/.cache/pocketserve/gpu.lock`), not on the Windows drive, where file locking is unreliable. Concurrent subagents therefore wait their turn instead of distorting each other's timings.
 
 ### 8.5 Workloads (`benchmarks/workloads.py`)
 

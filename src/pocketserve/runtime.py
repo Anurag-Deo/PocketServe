@@ -15,7 +15,7 @@ from typing import IO, Any, Literal, TypeVar
 import pynvml
 import torch
 
-LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
+LOCK_PATH = Path.home() / ".cache" / "pocketserve" / "gpu.lock"
 
 _path_locks: dict[Path, threading.RLock] = {}
 _registry_lock = threading.Lock()

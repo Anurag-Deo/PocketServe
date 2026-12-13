@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
-from nano_infer.serving.sampling import SamplingParams
+from pocketserve.serving.sampling import SamplingParams
 
 
 class RequestState(Enum):

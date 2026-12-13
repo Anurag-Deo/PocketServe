@@ -2,11 +2,11 @@
 
 import pytest
 
-from nano_infer.config import EngineConfig
-from nano_infer.serving.block_manager import BlockManager
-from nano_infer.serving.request import Request, RequestState
-from nano_infer.serving.sampling import SamplingParams
-from nano_infer.serving.scheduler import Scheduler
+from pocketserve.config import EngineConfig
+from pocketserve.serving.block_manager import BlockManager
+from pocketserve.serving.request import Request, RequestState
+from pocketserve.serving.sampling import SamplingParams
+from pocketserve.serving.scheduler import Scheduler
 
 
 def _requests(n: int) -> list[Request]:

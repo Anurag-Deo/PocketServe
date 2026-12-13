@@ -12,8 +12,8 @@ from typing import Literal
 import pynvml
 import pytest
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.runtime import ResultLine, StepTimer, gpu_lock, sample_gpu, write_result
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.runtime import ResultLine, StepTimer, gpu_lock, sample_gpu, write_result
 
 
 def _line(track: Literal["A", "B"]) -> ResultLine:
@@ -250,8 +250,8 @@ def test_step_timer_excludes_input_staging_from_both_intervals(
         calls.append("gpu")
         return "result"
 
-    monkeypatch.setattr("nano_infer.runtime.time.perf_counter_ns", lambda: clock)
-    monkeypatch.setattr("nano_infer.runtime.torch.cuda.Event", Event)
+    monkeypatch.setattr("pocketserve.runtime.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr("pocketserve.runtime.torch.cuda.Event", Event)
     timer = StepTimer()
     assert timer.measure(host, gpu, prepare_fn=prepare) == ("scheduled", "result")
     assert timer.host_ms() == [3.0]

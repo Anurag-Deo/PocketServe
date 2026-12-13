@@ -2,9 +2,9 @@
 
 from collections.abc import Callable
 
-from nano_infer.config import EngineConfig
-from nano_infer.serving.block_manager import BlockManager, OutOfBlocksError
-from nano_infer.serving.request import Request, RequestState
+from pocketserve.config import EngineConfig
+from pocketserve.serving.block_manager import BlockManager, OutOfBlocksError
+from pocketserve.serving.request import Request, RequestState
 
 
 class Scheduler:

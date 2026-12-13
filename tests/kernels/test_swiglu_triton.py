@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nano_infer.kernels.swiglu_triton import swiglu_fused
+from pocketserve.kernels.swiglu_triton import swiglu_fused
 
 pytestmark = pytest.mark.gpu
 

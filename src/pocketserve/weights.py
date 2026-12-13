@@ -6,7 +6,7 @@ import torch
 from safetensors import safe_open
 from torch import Tensor
 
-from nano_infer.config import ModelConfig
+from pocketserve.config import ModelConfig
 
 
 def load_weights(

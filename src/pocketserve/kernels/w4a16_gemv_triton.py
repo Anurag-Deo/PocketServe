@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from nano_infer.quant.pack_int4 import PackedInt4
+from pocketserve.quant.pack_int4 import PackedInt4
 
 
 @triton.jit

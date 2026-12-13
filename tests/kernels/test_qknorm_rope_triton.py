@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.kernels.qknorm_rope_triton import qknorm_rope_fused
+from pocketserve.kernels.qknorm_rope_triton import qknorm_rope_fused
 
 pytestmark = pytest.mark.gpu
 

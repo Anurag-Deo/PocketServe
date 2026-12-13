@@ -11,8 +11,8 @@ from torch import Tensor
 from benchmarks import run_ablation
 from benchmarks.run_ablation import parse_overrides
 from benchmarks.stages import STAGES, run_matrix
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.model.paged_cache import PagedKVCache
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.model.paged_cache import PagedKVCache
 
 
 def test_every_stage_has_a_runner() -> None:

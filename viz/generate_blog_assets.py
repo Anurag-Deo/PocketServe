@@ -19,8 +19,8 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.patches import FancyArrowPatch, Rectangle
 
-from nano_infer.config import EngineConfig
-from nano_infer.quant.pack_int4 import BITS_PER_VALUE, VALUES_PER_WORD
+from pocketserve.config import EngineConfig
+from pocketserve.quant.pack_int4 import BITS_PER_VALUE, VALUES_PER_WORD
 
 Row = dict[str, Any]
 PALETTE = ("#2463a6", "#e48242", "#41936f", "#9a5ba8", "#c75b59", "#64748b")

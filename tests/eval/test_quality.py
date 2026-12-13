@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.eval.quality import check_lossy, kl_divergence, perplexity
+from pocketserve.eval.quality import check_lossy, kl_divergence, perplexity
 
 
 def test_perplexity_of_zero_logits_is_vocabulary_size() -> None:

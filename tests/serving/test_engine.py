@@ -6,11 +6,11 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache
-from nano_infer.serving.engine import Generation, LLMEngine
-from nano_infer.serving.sampling import SamplingParams
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import KVCache
+from pocketserve.serving.engine import Generation, LLMEngine
+from pocketserve.serving.sampling import SamplingParams
 
 pytestmark = pytest.mark.gpu
 
@@ -78,9 +78,9 @@ def make_engine(
         return w
 
     saved = weights(torch.device("cuda"))
-    monkeypatch.setattr("nano_infer.serving.engine.resolve_model_dir", lambda _: None)
-    monkeypatch.setattr("nano_infer.serving.engine.ModelConfig.from_pretrained", lambda _: config)
-    monkeypatch.setattr("nano_infer.serving.engine.load_weights", lambda *args, **kwargs: saved)
+    monkeypatch.setattr("pocketserve.serving.engine.resolve_model_dir", lambda _: None)
+    monkeypatch.setattr("pocketserve.serving.engine.ModelConfig.from_pretrained", lambda _: config)
+    monkeypatch.setattr("pocketserve.serving.engine.load_weights", lambda *args, **kwargs: saved)
     return lambda cfg, eos=frozenset(), calibration_prompts=None: LLMEngine(
         cfg, eos, torch.device("cuda"), calibration_prompts=calibration_prompts, num_blocks=512
     )
@@ -142,7 +142,7 @@ def test_paged_pool_sizing_follows_largest_warmup_step(
     make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nano_infer.model.qwen3 import Qwen3Model
+    from pocketserve.model.qwen3 import Qwen3Model
 
     tokens_seen: list[tuple[int, list[int]]] = []
     seen_at_read: list[tuple[int, list[int]]] = []
@@ -213,8 +213,8 @@ def test_workload_warmup_uses_actual_static_batches(
 def test_static_paged_reserves_decode_blocks_before_admission(
     make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
 ) -> None:
-    from nano_infer.model.paged_cache import PagedKVCache
-    from nano_infer.serving.block_manager import BlockManager
+    from pocketserve.model.paged_cache import PagedKVCache
+    from pocketserve.serving.block_manager import BlockManager
 
     config = EngineConfig(
         kv_cache="paged",
@@ -238,7 +238,7 @@ def test_static_paged_warmup_uses_full_padded_batch(
     make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nano_infer.model.qwen3 import Qwen3Model
+    from pocketserve.model.qwen3 import Qwen3Model
 
     seen: list[list[int]] = []
     original = Qwen3Model.forward
@@ -283,7 +283,7 @@ def test_concat_reports_actual_peak_kv_allocation(
 def test_engine_can_share_model_and_set_paged_capacity(
     make_engine: Callable[[EngineConfig, frozenset[int]], LLMEngine],
 ) -> None:
-    from nano_infer.model.paged_cache import PagedKVCache
+    from pocketserve.model.paged_cache import PagedKVCache
 
     cfg = EngineConfig(
         kv_cache="paged",
@@ -409,9 +409,9 @@ def test_padded_host_preparation_is_timed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CPU planning counts as scheduling but staging does not."""
-    from nano_infer.runtime import StepTimer
-    from nano_infer.serving.request import Request
-    from nano_infer.serving.scheduler import Scheduler
+    from pocketserve.runtime import StepTimer
+    from pocketserve.serving.request import Request
+    from pocketserve.serving.scheduler import Scheduler
 
     engine = make_engine(
         EngineConfig(scheduler="static", max_batch_size=2, max_seq_len=16), frozenset()
@@ -433,7 +433,7 @@ def test_padded_host_preparation_is_timed(
         clock += 100_000_000
         return stage(plan)
 
-    monkeypatch.setattr("nano_infer.runtime.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr("pocketserve.runtime.time.perf_counter_ns", lambda: clock)
     monkeypatch.setattr(engine, "_prepare_host", host)
     monkeypatch.setattr(engine, "_stage", staging)
     timer = StepTimer()

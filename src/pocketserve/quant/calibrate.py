@@ -5,9 +5,9 @@ from collections.abc import Callable, Sequence
 import torch
 from torch import Tensor, nn
 
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import NoKVCache
-from nano_infer.model.qwen3 import Qwen3Model
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import NoKVCache
+from pocketserve.model.qwen3 import Qwen3Model
 
 
 @torch.inference_mode()

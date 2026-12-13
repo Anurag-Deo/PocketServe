@@ -5,12 +5,12 @@ import weakref
 import torch
 from torch import Tensor
 
-from nano_infer.config import AttnBackend, ModelConfig
-from nano_infer.kernels.kv_cache_triton import store_paged
-from nano_infer.kernels.paged_attn_triton import paged_decode_attention
-from nano_infer.kernels.paged_prefill_attn_triton import paged_prefill_attention
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.paged_flash_prefill import PagedFlashPrefill
+from pocketserve.config import AttnBackend, ModelConfig
+from pocketserve.kernels.kv_cache_triton import store_paged
+from pocketserve.kernels.paged_attn_triton import paged_decode_attention
+from pocketserve.kernels.paged_prefill_attn_triton import paged_prefill_attention
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.paged_flash_prefill import PagedFlashPrefill
 
 
 class PagedKVCache:

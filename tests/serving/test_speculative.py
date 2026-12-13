@@ -9,13 +9,13 @@ import pytest
 import torch
 from torch import Tensor
 
-from nano_infer.config import EngineConfig, ModelConfig
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.runtime import StepTimer
-from nano_infer.serving.block_manager import BlockManager
-from nano_infer.serving.engine import LLMEngine
-from nano_infer.serving.sampling import SamplingParams
-from nano_infer.serving.speculative import SpeculativeDecoder, _accept, _resample
+from pocketserve.config import EngineConfig, ModelConfig
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.runtime import StepTimer
+from pocketserve.serving.block_manager import BlockManager
+from pocketserve.serving.engine import LLMEngine
+from pocketserve.serving.sampling import SamplingParams
+from pocketserve.serving.speculative import SpeculativeDecoder, _accept, _resample
 
 pytestmark = pytest.mark.gpu
 
@@ -60,19 +60,19 @@ def make_decoders(
     torch.manual_seed(12)
     saved = {"target": _weights(target), "draft": _weights(draft)}
     monkeypatch.setattr(
-        "nano_infer.serving.speculative.resolve_model_dir", lambda model_id: Path(model_id)
+        "pocketserve.serving.speculative.resolve_model_dir", lambda model_id: Path(model_id)
     )
     monkeypatch.setattr(
-        "nano_infer.serving.engine.resolve_model_dir", lambda model_id: Path(model_id)
+        "pocketserve.serving.engine.resolve_model_dir", lambda model_id: Path(model_id)
     )
     monkeypatch.setattr(
         ModelConfig, "from_pretrained", lambda path: target if path.name == "target" else draft
     )
     monkeypatch.setattr(
-        "nano_infer.serving.speculative.load_weights", lambda path, device: saved[path.name]
+        "pocketserve.serving.speculative.load_weights", lambda path, device: saved[path.name]
     )
     monkeypatch.setattr(
-        "nano_infer.serving.engine.load_weights", lambda path, device: saved[path.name]
+        "pocketserve.serving.engine.load_weights", lambda path, device: saved[path.name]
     )
     config = EngineConfig(
         model_id="target",
@@ -228,7 +228,7 @@ def test_requests_share_the_same_arrival_time(
         return logits
 
     monkeypatch.setattr(decoder, "_forward", forward)
-    monkeypatch.setattr("nano_infer.serving.speculative.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr("pocketserve.serving.speculative.time.perf_counter_ns", lambda: clock)
     result = decoder.generate([[1, 2], [3, 4]], SamplingParams(max_new_tokens=1))
     assert [generation.ttft_ms for generation in result.generations] == [1000.0, 2000.0]
 
@@ -359,7 +359,7 @@ def test_first_accepted_burst_is_timed(
         return logits
 
     monkeypatch.setattr(decoder, "_forward", forward)
-    monkeypatch.setattr("nano_infer.serving.speculative.time.perf_counter_ns", lambda: clock)
+    monkeypatch.setattr("pocketserve.serving.speculative.time.perf_counter_ns", lambda: clock)
     result = decoder.generate([[1, 2, 3]], SamplingParams(max_new_tokens=5))
     assert result.generations[0].token_ids == [7, 7, 7, 7, 7]
     assert result.num_draft_tokens == result.num_accepted_tokens == 3
@@ -415,14 +415,14 @@ def test_reuses_target_and_respects_explicit_pool_size(
     """A shared packed model is not loaded again, and both pools use the requested size."""
     decoder, target = make_decoders()
     original_load = __import__(
-        "nano_infer.serving.speculative", fromlist=["load_weights"]
+        "pocketserve.serving.speculative", fromlist=["load_weights"]
     ).load_weights
 
     def load_draft_only(path: Path, device: torch.device) -> dict[str, Tensor]:
         assert path.name == "draft"
         return original_load(path, device)
 
-    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", load_draft_only)
+    monkeypatch.setattr("pocketserve.serving.speculative.load_weights", load_draft_only)
     shared = SpeculativeDecoder(decoder.config, frozenset(), model=target.model, num_blocks=2)
     assert shared.model is target.model
     assert shared.target_cache.num_blocks == shared.draft_cache.num_blocks == 2
@@ -434,7 +434,7 @@ def test_reuses_target_and_respects_explicit_pool_size(
     def no_load(path: Path, device: torch.device) -> dict[str, Tensor]:
         raise AssertionError("a shared model must not reload weights")
 
-    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", no_load)
+    monkeypatch.setattr("pocketserve.serving.speculative.load_weights", no_load)
     both = SpeculativeDecoder(
         decoder.config,
         frozenset(),
@@ -453,7 +453,7 @@ def test_draft_directory_can_be_pinned(
     """An explicit draft snapshot is used instead of resolving the model ID again."""
     decoder, target = make_decoders()
     original_load = __import__(
-        "nano_infer.serving.speculative", fromlist=["load_weights"]
+        "pocketserve.serving.speculative", fromlist=["load_weights"]
     ).load_weights
     snapshot = Path("snapshot/draft")
     seen: list[Path] = []
@@ -462,7 +462,7 @@ def test_draft_directory_can_be_pinned(
         seen.append(path)
         return original_load(path, device)
 
-    monkeypatch.setattr("nano_infer.serving.speculative.load_weights", load)
+    monkeypatch.setattr("pocketserve.serving.speculative.load_weights", load)
     shared = SpeculativeDecoder(
         decoder.config,
         frozenset(),

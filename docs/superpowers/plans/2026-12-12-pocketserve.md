@@ -1,14 +1,14 @@
-# nano-infer Implementation Plan
+# PocketServe Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the `nano-infer` engine and run every ablation stage, so that `results/` holds all measurements and `viz/generate_blog_assets.py` regenerates every table and figure for the README and the blog post.
+**Goal:** Build the PocketServe engine and run every ablation stage, so that `results/` holds all measurements and `viz/generate_blog_assets.py` regenerates every table and figure for the README and the blog post.
 
 **Architecture:** One `Qwen3Model` (PyTorch, with Triton kernels behind flags) is driven by one `LLMEngine` whose behaviour is set entirely by `EngineConfig`. A benchmark CLI maps each stage ID to a configuration and a workload, gates the result, and appends one JSON line. Subagents write independent pieces in parallel; every GPU command holds one lock, so measurements queue.
 
 **Tech Stack:** Python 3.13, PyTorch 2.15.0, Triton 3.9.0, safetensors, tokenizers, pynvml, matplotlib, pytest, ruff, pyright. Hugging Face `transformers` and `datasets` only for building the golden oracle.
 
-**Spec:** `docs/superpowers/specs/2026-12-12-nano-infer-design.md`
+**Spec:** `docs/superpowers/specs/2026-12-12-pocketserve-design.md`
 
 ## Global Constraints
 
@@ -17,7 +17,7 @@
 - Versions pinned in `pyproject.toml`: Python 3.13, `torch==2.15.0`, `triton==3.9.0`. Only the integrator edits `pyproject.toml`.
 - `./check.sh` (ruff format, ruff check, pyright, pytest) is green at the end of every task.
 - Code standard (spec section 12): docstring on every module, class and public function; full type hints; no dead code, no debugging leftovers, no `TODO`, no silent fallbacks.
-- Every command or test that uses the GPU runs inside `nano_infer.gpu_lock()` (contract C8).
+- Every command or test that uses the GPU runs inside `pocketserve.gpu_lock()` (contract C8).
 - Tests that need the GPU are marked `@pytest.mark.gpu`.
 - Subagents do not commit. The integrator commits each task by its file paths when its checks pass.
 - Nothing is measured on a GPU other than the owner's unless the result line says so in `gpu_name`.
@@ -26,7 +26,7 @@
 
 Later tasks use these names exactly. A task that owns a contract may add private helpers and may add fields with defaults; it may not rename or remove what is listed.
 
-**C1 `src/nano_infer/config.py`**
+**C1 `src/pocketserve/config.py`**
 
 ```python
 KVMode = Literal["none", "static", "static_cat", "paged"]
@@ -102,7 +102,7 @@ Validation rules: `kv_cache="none"` requires `scheduler="single"`; `scheduler="c
 | B11b | B11a with `chunked_prefill: true` |
 | BMAX | B11b with `quant: int4_triton`, `kv_dtype: fp8` |
 
-**C1b `src/nano_infer/hub.py`** (exists from Task 1)
+**C1b `src/pocketserve/hub.py`** (exists from Task 1)
 
 ```python
 def resolve_model_dir(model_id: str) -> Path          # snapshot_download, cached under the Linux home
@@ -110,7 +110,7 @@ def load_eos_ids(model_dir: Path) -> frozenset[int]   # generation_config.json e
 def load_tokenizer(model_dir: Path) -> Tokenizer      # tokenizers.Tokenizer.from_file
 ```
 
-**C2 `src/nano_infer/weights.py`**
+**C2 `src/pocketserve/weights.py`**
 
 ```python
 def load_weights(model_dir: Path, device: torch.device, fuse_projections: bool = True) -> dict[str, Tensor]
@@ -119,7 +119,7 @@ def load_weights(model_dir: Path, device: torch.device, fuse_projections: bool =
 
 Keys follow the checkpoint names, with two fusions: `model.layers.{i}.self_attn.qkv_proj.weight` is `[(num_query_heads + 2 * num_kv_heads) * head_dim, hidden_size]`, query rows first, then key rows, then value rows; `model.layers.{i}.mlp.gate_up_proj.weight` is `[2 * intermediate_size, hidden_size]`, gate rows first. `lm_head.weight` is always present (the embedding tensor when tied). All tensors are BF16 on `device`.
 
-**C3 `src/nano_infer/model/`**
+**C3 `src/pocketserve/model/`**
 
 ```python
 # layers.py
@@ -175,7 +175,7 @@ class Qwen3Model(nn.Module):
     def bytes_per_decode_token(self) -> int   # bytes of weight data read for one decode token
 ```
 
-**C4 `src/nano_infer/kernels/` (Triton wrappers; each file also defines the kernel's launch parameters)**
+**C4 `src/pocketserve/kernels/` (Triton wrappers; each file also defines the kernel's launch parameters)**
 
 ```python
 # rmsnorm_triton.py
@@ -197,7 +197,7 @@ def paged_prefill_attention(q: Tensor, k_cache: Tensor, v_cache: Tensor, block_t
    # q [T, qh, hd]; -> [T, qh, hd]; token j of sequence s attends to all cached tokens plus tokens of s up to j
 ```
 
-**C5 `src/nano_infer/quant/pack_int4.py` (Task 5)**
+**C5 `src/pocketserve/quant/pack_int4.py` (Task 5)**
 
 ```python
 @dataclass(frozen=True)
@@ -213,7 +213,7 @@ def unpack_int4(weight: PackedInt4) -> Tensor                                   
 def awq_search_scale(weight: Tensor, activations: Tensor, group_size: int = 128) -> Tensor    # [k]; ranks candidates with the group size used for packing
 ```
 
-**C6 `src/nano_infer/serving/block_manager.py` (Task 7), pure Python**
+**C6 `src/pocketserve/serving/block_manager.py` (Task 7), pure Python**
 
 ```python
 class OutOfBlocksError(Exception): ...
@@ -238,7 +238,7 @@ def truncate(self, seq_id: int, new_len: int) -> list[int]    # drop tokens past
     def allocated_slots(self) -> int; def live_tokens(self) -> int; def cache_stats(self) -> PrefixCacheStats
 ```
 
-**C7 `src/nano_infer/eval/` (Task 3)**
+**C7 `src/pocketserve/eval/` (Task 3)**
 
 ```python
 # correctness.py
@@ -250,7 +250,7 @@ class Oracle:
     step_top_logits: Tensor                            # [8, 64, 16] float32: their logits, descending
     wikitext_ppl: float; wikitext_tokens: Tensor       # [N] int64, WikiText-2 test split
 def oracle_path(results_dir: Path) -> Path             # results/oracle/oracle.pt
-def build_oracle(model_id: str, results_dir: Path) -> Oracle   # Hugging Face transformers; command: uv run --group oracle python -m nano_infer.eval.correctness --build-oracle
+def build_oracle(model_id: str, results_dir: Path) -> Oracle   # Hugging Face transformers; command: uv run --group oracle python -m pocketserve.eval.correctness --build-oracle
 def load_oracle(results_dir: Path) -> Oracle
 @dataclass(frozen=True)
 class GateReport: passed: bool; exact_match_pct: float; max_logit_diff: float; near_ties: int; detail: str
@@ -264,10 +264,10 @@ def kl_divergence(logits_p: Tensor, logits_q: Tensor) -> float                  
 def check_lossy(ppl: float, kl: float, oracle_ppl: float) -> GateReport                  # spec 7.6: ppl < 2 * oracle_ppl and kl < 1.0
 ```
 
-**C8 `src/nano_infer/runtime.py` (Task 8)**
+**C8 `src/pocketserve/runtime.py` (Task 8)**
 
 ```python
-LOCK_PATH = Path.home() / ".cache" / "nano-infer" / "gpu.lock"
+LOCK_PATH = Path.home() / ".cache" / "pocketserve" / "gpu.lock"
 @contextmanager
 def gpu_lock(lock_path: Path = LOCK_PATH) -> Iterator[None]
 @dataclass(frozen=True)
@@ -311,7 +311,7 @@ class StepTimer:   # per-step GPU time (CUDA events) and host scheduler time
     def gpu_ms(self) -> list[float]; def host_ms(self) -> list[float]
 ```
 
-**C9 `src/nano_infer/serving/` (Task 11; `speculative.py` is Task 14)**
+**C9 `src/pocketserve/serving/` (Task 11; `speculative.py` is Task 14)**
 
 ```python
 # sampling.py
@@ -341,7 +341,7 @@ class LLMEngine:
     def max_concurrent_requests(self, prompt_len: int, gen_len: int) -> int   # largest batch that fits without running out of blocks
 ```
 
-**C10 `src/nano_infer/serving/speculative.py` (Task 14)**
+**C10 `src/pocketserve/serving/speculative.py` (Task 14)**
 
 ```python
 class SpeculativeDecoder:
@@ -358,18 +358,18 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 1: Environment
 
-**Files:** Create: `pyproject.toml`, `.python-version`, `.gitignore`, `.gitattributes`, `check.sh`, `src/nano_infer/__init__.py`
+**Files:** Create: `pyproject.toml`, `.python-version`, `.gitignore`, `.gitattributes`, `check.sh`, `src/pocketserve/__init__.py`
 
 - [x] **Step 1:** `uv sync --all-groups` resolves torch 2.15.0 and triton 3.9.0 on Python 3.13.
 - [ ] **Step 2:** Verify the GPU is visible to Triton on `sm_120`: a 12-line throwaway script that adds two float32 vectors with a Triton kernel and checks the result; delete it afterwards. Command: `uv run python <script>`. Expected: `True`.
-- [ ] **Step 3:** Add `src/nano_infer/hub.py` (C1b) and `tests/test_smoke.py` (`test_version_is_defined`: `nano_infer.__version__ == "0.1.0"`; `test_resolve_model_dir_downloads_config`: `Qwen/Qwen3-0.6B` resolves to a directory containing `config.json`). `./check.sh`; expected: all four checks exit 0.
-- [ ] **Step 4:** Commit `pyproject.toml uv.lock .python-version .gitignore .gitattributes check.sh src/nano_infer/ docs/`.
+- [ ] **Step 3:** Add `src/pocketserve/hub.py` (C1b) and `tests/test_smoke.py` (`test_version_is_defined`: `pocketserve.__version__ == "0.1.0"`; `test_resolve_model_dir_downloads_config`: `Qwen/Qwen3-0.6B` resolves to a directory containing `config.json`). `./check.sh`; expected: all four checks exit 0.
+- [ ] **Step 4:** Commit `pyproject.toml uv.lock .python-version .gitignore .gitattributes check.sh src/pocketserve/ docs/`.
 
 ## Wave 1: independent pieces (Tasks 2 to 9 run in parallel; no two of them edit the same file)
 
 ### Task 2: Core model (A0 to A2)
 
-**Files:** Create: `src/nano_infer/config.py`, `src/nano_infer/weights.py`, `src/nano_infer/model/__init__.py`, `model/layers.py`, `model/attention.py`, `model/kv_cache.py`, `model/qwen3.py`, `configs/ablations_track_a.yaml`, `configs/ablations_track_b.yaml`; Test: `tests/test_config.py`, `tests/test_weights.py`, `tests/model/test_layers.py`, `tests/model/test_kv_cache.py`, `tests/model/test_qwen3.py`
+**Files:** Create: `src/pocketserve/config.py`, `src/pocketserve/weights.py`, `src/pocketserve/model/__init__.py`, `model/layers.py`, `model/attention.py`, `model/kv_cache.py`, `model/qwen3.py`, `configs/ablations_track_a.yaml`, `configs/ablations_track_b.yaml`; Test: `tests/test_config.py`, `tests/test_weights.py`, `tests/model/test_layers.py`, `tests/model/test_kv_cache.py`, `tests/model/test_qwen3.py`
 
 **Consumes:** C1, C2, C3, C7 (`load_oracle`).
 
@@ -379,16 +379,16 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
   - `test_layers.py` (gpu): `test_qk_norm_rope_matches_manual_computation` (float64 manual norm then rotation at positions 0, 1, 1500, 4000; max diff < 1e-4 in float32); `test_rms_norm_matches_manual`; `test_swiglu_matches_manual`.
   - `test_kv_cache.py` (gpu): `test_static_cache_equals_full_attention` (random q, k, v, 3 sequences of lengths 7, 1, 40; extend in two passes; result equals one full causal pass, max diff < 1e-3); `test_concat_variant_equals_preallocated`; `test_reset_clears_cache` (attention after reset equals no context).
   - `test_qwen3.py` (gpu): `test_greedy_tokens_match_oracle` (all 64 tokens on the 8 oracle prompts, static cache and SDPA); `test_cache_less_decoding_matches_static_cache` (32 tokens on 2 prompts, `kv_cache="none"`); `test_eager_and_sdpa_choose_same_tokens` (32 tokens on 3 prompts).
-- [ ] **Step 2:** Run `uv run pytest tests/test_config.py -q`; expected: FAIL, module `nano_infer.config` missing.
+- [ ] **Step 2:** Run `uv run pytest tests/test_config.py -q`; expected: FAIL, module `pocketserve.config` missing.
 - [ ] **Step 3:** Implement C1 with the stage YAML files.
 - [ ] **Step 4:** Implement C2. Both models are downloaded on first use into the Hugging Face cache under the Linux home.
 - [ ] **Step 5:** Implement C3: `layers.py` (eager torch operations), `attention.py`, `kv_cache.py` (`NoKVCache`, `StaticKVCache`), `qwen3.py`. Prefill with SDPA uses `is_causal=True` on the new tokens; decode gathers the cached keys and values. `NoKVCache` runs one full causal pass over the whole sequence each step.
-- [ ] **Step 6:** Run `uv run pytest tests -q`; expected: PASS. If `results/oracle/oracle.pt` does not exist when Step 6 reaches `test_greedy_tokens_match_oracle`, run `uv run --group oracle python -m nano_infer.eval.correctness --build-oracle` (Task 3 runs in parallel and writes the same file atomically).
+- [ ] **Step 6:** Run `uv run pytest tests -q`; expected: PASS. If `results/oracle/oracle.pt` does not exist when Step 6 reaches `test_greedy_tokens_match_oracle`, run `uv run --group oracle python -m pocketserve.eval.correctness --build-oracle` (Task 3 runs in parallel and writes the same file atomically).
 - [ ] **Step 7:** `./check.sh` green. Integrator commits Task 2's files.
 
 ### Task 3: Oracle, quality metrics and prompt files
 
-**Files:** Create: `src/nano_infer/eval/__init__.py`, `eval/correctness.py`, `eval/quality.py`, `benchmarks/prompts/oracle_prompts.jsonl`, `benchmarks/prompts/spec_code.jsonl`, `spec_qa.jsonl`, `spec_creative.jsonl`; Test: `tests/eval/test_correctness.py`, `tests/eval/test_quality.py`
+**Files:** Create: `src/pocketserve/eval/__init__.py`, `eval/correctness.py`, `eval/quality.py`, `benchmarks/prompts/oracle_prompts.jsonl`, `benchmarks/prompts/spec_code.jsonl`, `spec_qa.jsonl`, `spec_creative.jsonl`; Test: `tests/eval/test_correctness.py`, `tests/eval/test_quality.py`
 
 **Consumes:** C1b.
 
@@ -397,12 +397,12 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 - [ ] **Step 3:** Run `uv run pytest tests/eval -q`; expected: FAIL, modules missing.
 - [ ] **Step 4:** Implement C7. `build_oracle` loads the model with Hugging Face transformers in BF16 on the GPU, records the last-position prefill logits and 64 greedy tokens per prompt, and the WikiText-2 perplexity (test split, non-overlapping 2,048-token windows). It writes `oracle.pt` through a temporary file and rename. WikiText-2 comes from `datasets.load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")`, texts joined with `"\n\n"`.
 - [ ] **Step 5:** Run `uv run pytest tests/eval -q`; expected: PASS.
-- [ ] **Step 6:** Build the oracle: `uv run --group oracle python -m nano_infer.eval.correctness --build-oracle`; expected: `results/oracle/oracle.pt` exists and the command prints the perplexity.
+- [ ] **Step 6:** Build the oracle: `uv run --group oracle python -m pocketserve.eval.correctness --build-oracle`; expected: `results/oracle/oracle.pt` exists and the command prints the perplexity.
 - [ ] **Step 7:** `./check.sh` green. Integrator commits Task 3's files and `results/oracle/`.
 
 ### Task 4: Triton fusion kernels and per-operation micro-benchmark
 
-**Files:** Create: `src/nano_infer/kernels/__init__.py`, `kernels/rmsnorm_triton.py`, `kernels/qknorm_rope_triton.py`, `kernels/swiglu_triton.py`, `benchmarks/microbench_ops.py`; Test: `tests/kernels/test_rmsnorm_triton.py`, `test_qknorm_rope_triton.py`, `test_swiglu_triton.py`
+**Files:** Create: `src/pocketserve/kernels/__init__.py`, `kernels/rmsnorm_triton.py`, `kernels/qknorm_rope_triton.py`, `kernels/swiglu_triton.py`, `benchmarks/microbench_ops.py`; Test: `tests/kernels/test_rmsnorm_triton.py`, `test_qknorm_rope_triton.py`, `test_swiglu_triton.py`
 
 **Consumes:** C4 (first three entries), C3 shapes (`hidden_size` 2048, 16 and 8 heads, head_dim 128, intermediate 6144).
 
@@ -415,7 +415,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 5: INT4 packing and kernel
 
-**Files:** Create: `src/nano_infer/quant/__init__.py`, `quant/pack_int4.py`, `src/nano_infer/kernels/w4a16_gemv_triton.py`; Test: `tests/quant/test_pack_int4.py`, `tests/kernels/test_w4a16_gemv_triton.py`
+**Files:** Create: `src/pocketserve/quant/__init__.py`, `quant/pack_int4.py`, `src/pocketserve/kernels/w4a16_gemv_triton.py`; Test: `tests/quant/test_pack_int4.py`, `tests/kernels/test_w4a16_gemv_triton.py`
 
 **Consumes:** C4 (`int4_matmul`), C5.
 
@@ -427,7 +427,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 6: Paged KV kernels and paged cache
 
-**Files:** Create: `src/nano_infer/kernels/kv_cache_triton.py`, `kernels/paged_attn_triton.py`, `kernels/paged_prefill_attn_triton.py`, `src/nano_infer/model/paged_cache.py`; Test: `tests/kernels/test_kv_cache_triton.py`, `tests/kernels/test_paged_attn_triton.py`, `tests/model/test_paged_cache.py`
+**Files:** Create: `src/pocketserve/kernels/kv_cache_triton.py`, `kernels/paged_attn_triton.py`, `kernels/paged_prefill_attn_triton.py`, `src/pocketserve/model/paged_cache.py`; Test: `tests/kernels/test_kv_cache_triton.py`, `tests/kernels/test_paged_attn_triton.py`, `tests/model/test_paged_cache.py`
 
 **Consumes:** C3 (`AttentionPlan`, the cache method signatures), C4 (`store_paged`, `paged_decode_attention`, `paged_prefill_attention`).
 
@@ -439,7 +439,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 7: Block manager
 
-**Files:** Create: `src/nano_infer/serving/__init__.py`, `serving/block_manager.py`; Test: `tests/serving/test_block_manager.py`
+**Files:** Create: `src/pocketserve/serving/__init__.py`, `serving/block_manager.py`; Test: `tests/serving/test_block_manager.py`
 
 **Consumes:** C6.
 
@@ -451,7 +451,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 8: Runtime, hardware roofline, workloads
 
-**Files:** Create: `src/nano_infer/runtime.py`, `benchmarks/hardware_roofline.py`, `benchmarks/workloads.py`; Test: `tests/test_runtime.py`, `tests/benchmarks/test_workloads.py`
+**Files:** Create: `src/pocketserve/runtime.py`, `benchmarks/hardware_roofline.py`, `benchmarks/workloads.py`; Test: `tests/test_runtime.py`, `tests/benchmarks/test_workloads.py`
 
 **Consumes:** C1b.
 
@@ -483,7 +483,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 10: Model integration (fusions, INT4, compile, paged path)
 
-**Files:** Modify: `src/nano_infer/model/qwen3.py`, `model/layers.py`; Test: `tests/model/test_model_options.py`
+**Files:** Modify: `src/pocketserve/model/qwen3.py`, `model/layers.py`; Test: `tests/model/test_model_options.py`
 
 **Consumes:** C3 (including Task 6's `PagedKVCache`), C4, C5.
 
@@ -495,7 +495,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 11: Engine, schedulers, CUDA Graphs (B8 to B11a)
 
-**Files:** Create: `src/nano_infer/serving/sampling.py`, `serving/request.py`, `serving/scheduler.py`, `serving/cuda_graph.py`, `serving/engine.py`; Test: `tests/serving/test_sampling.py`, `test_scheduler.py`, `test_cuda_graph.py`, `test_engine.py`
+**Files:** Create: `src/pocketserve/serving/sampling.py`, `serving/request.py`, `serving/scheduler.py`, `serving/cuda_graph.py`, `serving/engine.py`; Test: `tests/serving/test_sampling.py`, `test_scheduler.py`, `test_cuda_graph.py`, `test_engine.py`
 
 **Consumes:** C1, C3, C6, C9.
 
@@ -507,7 +507,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 12: Benchmark runner
 
-**Files:** Create: `benchmarks/run_ablation.py`, `benchmarks/stages.py`, `benchmarks/profile_step.py`; Modify: `src/nano_infer/serving/speculative.py` is not touched here (Task 14); Test: `tests/benchmarks/test_stages.py`
+**Files:** Create: `benchmarks/run_ablation.py`, `benchmarks/stages.py`, `benchmarks/profile_step.py`; Modify: `src/pocketserve/serving/speculative.py` is not touched here (Task 14); Test: `tests/benchmarks/test_stages.py`
 
 **Consumes:** C1, C7, C8, C9.
 
@@ -522,7 +522,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 13: Chunked prefill (B11b)
 
-**Files:** Modify: `src/nano_infer/serving/scheduler.py`, `serving/engine.py`; Test: `tests/serving/test_scheduler.py` (add), `tests/serving/test_chunked_prefill.py`
+**Files:** Modify: `src/pocketserve/serving/scheduler.py`, `serving/engine.py`; Test: `tests/serving/test_scheduler.py` (add), `tests/serving/test_chunked_prefill.py`
 
 - [ ] **Step 1:** Failing tests: `test_long_prompt_is_split_into_chunks_of_at_most_the_budget` (prompt 1300, budget 512 → 3 passes with 512, 512, 276 prefill tokens); `test_decode_tokens_share_the_pass_with_a_prefill_chunk` (a decoding sequence appears in every pass of another sequence's prefill); `test_chunked_prefill_changes_no_tokens` (greedy output of a 1500-token prompt with and without chunked prefill).
 - [ ] **Step 2:** Run `uv run pytest tests/serving/test_chunked_prefill.py -q`; expected: FAIL.
@@ -532,7 +532,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 14: Speculative decoding (A12)
 
-**Files:** Create: `src/nano_infer/serving/speculative.py`; Test: `tests/serving/test_speculative.py`
+**Files:** Create: `src/pocketserve/serving/speculative.py`; Test: `tests/serving/test_speculative.py`
 
 **Consumes:** C3, C6, C9, C10.
 
@@ -544,7 +544,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 15: 8-bit KV cache (A7)
 
-**Files:** Modify: `src/nano_infer/kernels/kv_cache_triton.py`, `src/nano_infer/model/paged_cache.py`; Test: `tests/kernels/test_kv_cache_triton.py` (add), `tests/model/test_kv_dtype.py`
+**Files:** Modify: `src/pocketserve/kernels/kv_cache_triton.py`, `src/pocketserve/model/paged_cache.py`; Test: `tests/kernels/test_kv_cache_triton.py` (add), `tests/model/test_kv_dtype.py`
 
 - [ ] **Step 1:** Failing tests (gpu): `test_fp8_round_trip_relative_error` (max relative error < 0.1 on values of magnitude 1 to 30); `test_int8_per_head_round_trip_relative_error` (max relative error < 0.02); `test_quantised_cache_tokens_match_bf16_for_most_positions` (at least 95 % of 8 x 8 prefill argmaxes); `test_pool_bytes_halve`.
 - [ ] **Step 2:** Run `uv run pytest tests/model/test_kv_dtype.py -q`; expected: FAIL.
@@ -554,7 +554,7 @@ class SpecResult: generations: list[Generation]; step_gpu_ms: list[float]; sched
 
 ### Task 16: FP8 linear layers (A6c)
 
-**Files:** Create: `src/nano_infer/quant/fp8_linear.py`; Modify: `src/nano_infer/model/layers.py`, `model/qwen3.py`; Test: `tests/quant/test_fp8_linear.py`
+**Files:** Create: `src/pocketserve/quant/fp8_linear.py`; Modify: `src/pocketserve/model/layers.py`, `model/qwen3.py`; Test: `tests/quant/test_fp8_linear.py`
 
 - [ ] **Step 1:** Failing tests (gpu): `test_fp8_linear_matches_bf16` (max relative error < 0.1 on activations of magnitude 1 to 30); `test_fp8_preserves_argmax_for_most_positions` (at least 95 % of 8 x 8 prefill argmaxes).
 - [ ] **Step 2:** Run `uv run pytest tests/quant/test_fp8_linear.py -q`; expected: FAIL.

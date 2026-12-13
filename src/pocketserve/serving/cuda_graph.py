@@ -6,9 +6,9 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from nano_infer.model.attention import AttentionPlan
-from nano_infer.model.kv_cache import KVCache, StaticKVCache
-from nano_infer.model.paged_cache import PagedKVCache
+from pocketserve.model.attention import AttentionPlan
+from pocketserve.model.kv_cache import KVCache, StaticKVCache
+from pocketserve.model.paged_cache import PagedKVCache
 
 
 @dataclass
